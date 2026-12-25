@@ -1,0 +1,66 @@
+Subject: [PATCH] crontab: keep the previous table on replacement failure
+
+Do not install a short copy when the crontab filesystem fills. Check the
+copy and writeback before publishing a private replacement and report
+failures to the caller, including failures notifying crond.
+
+Upstream-Status: Pending
+---
+--- a/miscutils/crontab.c
++++ b/miscutils/crontab.c
+@@ -161,7 +161,10 @@
+ 		fchown(src_fd, pas->pw_uid, pas->pw_gid);
+ 		fd = open(pas->pw_name, O_RDONLY);
+ 		if (fd >= 0) {
+-			bb_copyfd_eof(fd, src_fd);
++			if (bb_copyfd_eof(fd, src_fd) < 0) {
++				unlink(tmp_fname);
++				return EXIT_FAILURE;
++			}
+ 			close(fd);
+ 			xlseek(src_fd, 0, SEEK_SET);
+ 		}
+@@ -174,15 +177,14 @@
+ 		/* fall through */
+ 
+ 	case 0: /* Replace (no -l, -e, or -r were given) */
+-		new_fname = xasprintf("%s.new", pas->pw_name);
+-		fd = open(new_fname, O_WRONLY|O_CREAT|O_TRUNC|O_APPEND, 0600);
+-		if (fd >= 0) {
+-			bb_copyfd_eof(src_fd, fd);
+-			close(fd);
+-			xrename(new_fname, pas->pw_name);
+-		} else {
+-			bb_error_msg("can't create %s/%s",
+-					crontab_dir, new_fname);
++		new_fname = xasprintf("%s.XXXXXX", pas->pw_name);
++		fd = xmkstemp(new_fname);
++		if (bb_copyfd_eof(src_fd, fd) < 0 || fsync(fd) || close(fd)
++		 || rename(new_fname, pas->pw_name)
++		) {
++			bb_perror_msg("can't replace %s/%s", crontab_dir, pas->pw_name);
++			unlink(new_fname);
++			return EXIT_FAILURE;
+ 		}
+ 		if (tmp_fname)
+ 			unlink(tmp_fname);
+@@ -196,7 +198,10 @@
+ 	while ((fd = open(CRONUPDATE, O_WRONLY|O_CREAT|O_APPEND, 0600)) >= 0) {
+ 		struct stat st;
+ 
+-		fdprintf(fd, "%s\n", pas->pw_name);
++		if (fdprintf(fd, "%s\n", pas->pw_name) < 0) {
++			bb_simple_perror_msg(CRONUPDATE);
++			return EXIT_FAILURE;
++		}
+ 		if (fstat(fd, &st) != 0 || st.st_nlink != 0) {
+ 			/*close(fd);*/
+ 			break;
+@@ -209,6 +214,7 @@
+ 	if (fd < 0) {
+ 		bb_error_msg("can't append to %s/%s",
+ 				crontab_dir, CRONUPDATE);
++		return EXIT_FAILURE;
+ 	}
+ 	return 0;
+ }
