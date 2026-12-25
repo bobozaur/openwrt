@@ -1,0 +1,633 @@
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -23,6 +23,7 @@
+ #include <netlink/msg.h>
+ #include <netlink/socket.h>
+ #include <netlink/attr.h>
++#include <netlink/errno.h>
+ 
+ #include <arpa/inet.h>
+ #include <net/if.h>
+@@ -78,10 +79,25 @@
+ 	}
+ }
+ 
+-int netlink_init(void)
++static int open_request_socket(void)
+ {
++	const struct timeval timeout = { .tv_sec = 1 };
++
+ 	rtnl_socket = create_socket(NETLINK_ROUTE);
+-	if (!rtnl_socket) {
++	if (!rtnl_socket)
++		return -1;
++	if (setsockopt(nl_socket_get_fd(rtnl_socket), SOL_SOCKET, SO_RCVTIMEO,
++		       &timeout, sizeof(timeout))) {
++		nl_socket_free(rtnl_socket);
++		rtnl_socket = NULL;
++		return -1;
++	}
++	return 0;
++}
++
++int netlink_init(void)
++{
++	if (open_request_socket()) {
+ 		error("Unable to open nl socket: %m");
+ 		goto err;
+ 	}
+@@ -573,11 +589,94 @@
+ }
+ 
+ 
++struct rtnl_result {
++	bool dump;
++	bool complete;
++	int status;
++};
++
++static int request_recv(struct nl_sock *sk, struct sockaddr_nl *addr,
++			unsigned char **buf, struct ucred **creds)
++{
++	/* libnl-tiny returns zero for EAGAIN, even mid-dump. */
++	int n = nl_recv(sk, addr, buf, creds);
++
++	return n ? n : -NLE_AGAIN;
++}
++
++static int request_check(struct nl_msg *msg, _o_unused void *arg)
++{
++	return (nlmsg_hdr(msg)->nlmsg_flags & NLM_F_DUMP_INTR) ? -NLE_DUMP_INTR : NL_OK;
++}
++
++static int request_done(struct nl_msg *msg, void *arg)
++{
++	struct rtnl_result *result = arg;
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
++	int status;
++
++	if (result->dump != (hdr->nlmsg_type == NLMSG_DONE))
++		return -NLE_MSG_TRUNC;
++	if (result->dump && hdr->nlmsg_len > NLMSG_HDRLEN) {
++		if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(status)))
++			return -NLE_MSG_TRUNC;
++		memcpy(&status, nlmsg_data(hdr), sizeof(status));
++		if (status)
++			result->status = -nl_syserr2nlerr(status);
++	}
++	result->complete = true;
++	return NL_STOP;
++}
++
++static int request_error(_o_unused struct sockaddr_nl *addr, struct nlmsgerr *err, void *arg)
++{
++	struct rtnl_result *result = arg;
++
++	result->complete = true;
++	result->status = -nl_syserr2nlerr(err->error);
++	return NL_STOP;
++}
++
++/* A failed send advances libnl's sequence number. A failed receive can
++ * leave replies queued. Reopen just the request socket in either case. */
++static int rtnl_request(struct nl_msg *msg, nl_recvmsg_msg_cb_t valid, void *arg)
++{
++	struct rtnl_result result = {
++		.dump = (nlmsg_hdr(msg)->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP,
++	};
++	struct nl_cb *cb;
++	int ret;
++
++	if (!rtnl_socket && open_request_socket())
++		return -NLE_BAD_SOCK;
++	cb = nl_cb_alloc(NL_CB_DEFAULT);
++	if (!cb)
++		return -NLE_NOMEM;
++
++	nl_cb_overwrite_recv(cb, request_recv);
++	nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, request_check, NULL);
++	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, request_done, &result);
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, request_done, &result);
++	nl_cb_err(cb, NL_CB_CUSTOM, request_error, &result);
++	if (valid)
++		nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, valid, arg);
++
++	ret = nl_send_auto_complete(rtnl_socket, msg);
++	while (ret >= 0 && !result.complete)
++		ret = nl_recvmsgs(rtnl_socket, cb);
++	nl_cb_put(cb);
++	if (result.complete)
++		return result.status;
++
++	nl_socket_free(rtnl_socket);
++	rtnl_socket = NULL;
++	return ret;
++}
++
+ struct addr_info {
+ 	int ifindex;
+ 	int af;
+-	struct odhcpd_ipaddr **oaddrs;
+-	bool pending;
++	struct odhcpd_ipaddr *addrs;
+ 	ssize_t ret;
+ };
+ 
+@@ -591,7 +690,9 @@
+ 	struct nlattr *nla[__IFA_MAX], *nla_addr = NULL;
+ 
+ 	if (hdr->nlmsg_type != RTM_NEWADDR)
+-		return NL_SKIP;
++		return -NLE_MSGTYPE_NOSUPPORT;
++	if (!nlmsg_valid_hdr(hdr, sizeof(*ifa)))
++		return -NLE_MSG_TRUNC;
+ 
+ 	ifa = NLMSG_DATA(hdr);
+ 	if (ifa->ifa_scope != RT_SCOPE_UNIVERSE ||
+@@ -599,7 +700,8 @@
+ 			(ctxt->ifindex && ifa->ifa_index != (unsigned)ctxt->ifindex))
+ 		return NL_SKIP;
+ 
+-	nlmsg_parse(hdr, sizeof(*ifa), nla, __IFA_MAX - 1, NULL);
++	if (nlmsg_parse(hdr, sizeof(*ifa), nla, __IFA_MAX - 1, NULL))
++		return -NLE_MSG_TRUNC;
+ 
+ 	switch (ifa->ifa_family) {
+ 	case AF_INET6:
+@@ -615,12 +717,13 @@
+ 	default:
+ 		break;
+ 	}
+-	if (!nla_addr)
+-		return NL_SKIP;
++	if (!nla_addr || nla_len(nla_addr) != (ifa->ifa_family == AF_INET6 ? 16 : 4) ||
++	    (nla[IFA_CACHEINFO] && nla_len(nla[IFA_CACHEINFO]) < (int)sizeof(struct ifa_cacheinfo)))
++		return -NLE_MSG_TRUNC;
+ 
+-	oaddrs = realloc(*(ctxt->oaddrs), sizeof(*oaddrs) * (ctxt->ret + 1));
++	oaddrs = realloc(ctxt->addrs, sizeof(*oaddrs) * (ctxt->ret + 1));
+ 	if (!oaddrs)
+-		return NL_SKIP;
++		return -NLE_NOMEM;
+ 
+ 	memset(&oaddrs[ctxt->ret], 0, sizeof(oaddrs[ctxt->ret]));
+ 	oaddrs[ctxt->ret].prefix_len = ifa->ifa_prefixlen;
+@@ -655,34 +758,12 @@
+ 		oaddrs[ctxt->ret].tentative = true;
+ 
+ 	ctxt->ret++;
+-	*(ctxt->oaddrs) = oaddrs;
++	ctxt->addrs = oaddrs;
+ 
+ 	return NL_OK;
+ }
+ 
+ 
+-static int cb_addr_finish(_o_unused struct nl_msg *msg, void *arg)
+-{
+-	struct addr_info *ctxt = (struct addr_info *)arg;
+-
+-	ctxt->pending = false;
+-
+-	return NL_STOP;
+-}
+-
+-
+-static int cb_addr_error(_o_unused struct sockaddr_nl *nla, struct nlmsgerr *err,
+-		void *arg)
+-{
+-	struct addr_info *ctxt = (struct addr_info *)arg;
+-
+-	ctxt->pending = false;
+-	ctxt->ret = err->error;
+-
+-	return NL_STOP;
+-}
+-
+-
+ static int prefix_cmp(const void *va, const void *vb)
+ {
+ 	const struct odhcpd_ipaddr *a = va, *b = vb;
+@@ -707,61 +788,49 @@
+ }
+ 
+ 
+-/* Detect all IPv[46]-addresses currently assigned to the given interface */
+-ssize_t netlink_get_interface_addrs(int ifindex, bool v6, struct odhcpd_ipaddr **oaddrs)
++static ssize_t get_addrs(int ifindex, int family, struct odhcpd_ipaddr **oaddrs,
++			 nl_recvmsg_msg_cb_t valid)
+ {
+ 	struct nl_msg *msg;
+ 	struct ifaddrmsg ifa = {
+-		.ifa_family = v6? AF_INET6: AF_INET,
+-		.ifa_prefixlen = 0,
+-		.ifa_flags = 0,
+-		.ifa_scope = 0,
++		.ifa_family = family,
+ 		.ifa_index = ifindex,
+ 	};
+-	struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
+ 	struct addr_info ctxt = {
+ 		.ifindex = ifindex,
+-		.af = v6? AF_INET6: AF_INET,
+-		.oaddrs = oaddrs,
+-		.ret = 0,
+-		.pending = true,
++		.af = family,
+ 	};
+-
+-	if (!cb) {
+-		ctxt.ret = -1;
+-		goto out;
+-	}
++	int ret;
+ 
+ 	msg = nlmsg_alloc_simple(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP);
+-
+-	if (!msg) {
+-		ctxt.ret = - 1;
+-		goto out;
++	if (!msg)
++		return -NLE_NOMEM;
++	ret = nlmsg_append(msg, &ifa, sizeof(ifa), 0);
++	if (!ret)
++		ret = rtnl_request(msg, valid, &ctxt);
++	nlmsg_free(msg);
++	if (ret < 0) {
++		free(ctxt.addrs);
++		return ret;
+ 	}
++	free(*oaddrs);
++	*oaddrs = ctxt.addrs;
++	return ctxt.ret;
++}
+ 
+-	nlmsg_append(msg, &ifa, sizeof(ifa), 0);
+-
+-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_addr_valid, &ctxt);
+-	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_addr_finish, &ctxt);
+-	nl_cb_err(cb, NL_CB_CUSTOM, cb_addr_error, &ctxt);
+-
+-	ctxt.ret = nl_send_auto_complete(rtnl_socket, msg);
+-	if (ctxt.ret < 0)
+-		goto free;
+-
+-	ctxt.ret = 0;
+-	while (ctxt.pending)
+-		nl_recvmsgs(rtnl_socket, cb);
+-
+-	if (ctxt.ret <= 0)
+-		goto free;
++/* Detect all IPv[46]-addresses currently assigned to the given interface */
++ssize_t netlink_get_interface_addrs(int ifindex, bool v6, struct odhcpd_ipaddr **oaddrs)
++{
++	ssize_t count = get_addrs(ifindex, v6 ? AF_INET6 : AF_INET, oaddrs, cb_addr_valid);
++	if (count <= 0)
++		return count;
+ 
+ 	time_t now = odhcpd_time();
+ 	struct odhcpd_ipaddr *oaddr = *oaddrs;
+ 
+-	qsort(oaddr, ctxt.ret, sizeof(*oaddr), v6 ? prefix6_cmp : prefix_cmp);
++	qsort(oaddr, count, sizeof(*oaddr), v6 ? prefix6_cmp : prefix_cmp);
+ 
+-	for (ssize_t i = 0; i < ctxt.ret; ++i) {
++	for (ssize_t i = 0; i < count; ++i) {
+ 		if (oaddr[i].preferred_lt < UINT32_MAX - now)
+ 			oaddr[i].preferred_lt += now;
+ 
+@@ -769,12 +838,7 @@
+ 			oaddr[i].valid_lt += now;
+ 	}
+ 
+-free:
+-	nlmsg_free(msg);
+-out:
+-	nl_cb_put(cb);
+-
+-	return ctxt.ret;
++	return count;
+ }
+ 
+ 
+@@ -788,7 +852,9 @@
+ 	struct in6_addr addr;
+ 
+ 	if (hdr->nlmsg_type != RTM_NEWADDR)
+-		return NL_SKIP;
++		return -NLE_MSGTYPE_NOSUPPORT;
++	if (!nlmsg_valid_hdr(hdr, sizeof(*ifa)))
++		return -NLE_MSG_TRUNC;
+ 
+ 	ifa = NLMSG_DATA(hdr);
+ 	if (ifa->ifa_scope != RT_SCOPE_LINK ||
+@@ -796,7 +862,8 @@
+ 			(ctxt->ifindex && ifa->ifa_index != (unsigned)ctxt->ifindex))
+ 		return NL_SKIP;
+ 
+-	nlmsg_parse(hdr, sizeof(*ifa), nla, __IFA_MAX - 1, NULL);
++	if (nlmsg_parse(hdr, sizeof(*ifa), nla, __IFA_MAX - 1, NULL))
++		return -NLE_MSG_TRUNC;
+ 
+ 	switch (ifa->ifa_family) {
+ 	case AF_INET6:
+@@ -807,17 +874,17 @@
+ 	default:
+ 		break;
+ 	}
+-	if (!nla_addr)
+-		return NL_SKIP;
++	if (!nla_addr || nla_len(nla_addr) != sizeof(addr))
++		return -NLE_MSG_TRUNC;
+ 
+ 	nla_memcpy(&addr, nla_addr, sizeof(addr));
+ 
+ 	if (!IN6_IS_ADDR_LINKLOCAL(&addr))
+ 		return NL_SKIP;
+ 
+-	oaddrs = realloc(*(ctxt->oaddrs), sizeof(*oaddrs) * (ctxt->ret + 1));
++	oaddrs = realloc(ctxt->addrs, sizeof(*oaddrs) * (ctxt->ret + 1));
+ 	if (!oaddrs)
+-		return NL_SKIP;
++		return -NLE_NOMEM;
+ 
+ 	memset(&oaddrs[ctxt->ret], 0, sizeof(oaddrs[ctxt->ret]));
+ 	memcpy(&oaddrs[ctxt->ret].addr, &addr, sizeof(oaddrs[ctxt->ret].addr));
+@@ -826,97 +893,23 @@
+ 		oaddrs[ctxt->ret].tentative = true;
+ 
+ 	ctxt->ret++;
+-	*(ctxt->oaddrs) = oaddrs;
++	ctxt->addrs = oaddrs;
+ 
+ 	return NL_OK;
+ }
+ 
+ 
+-static int cb_linklocal_finish(_o_unused struct nl_msg *msg, void *arg)
+-{
+-	struct addr_info *ctxt = (struct addr_info *)arg;
+-
+-	ctxt->pending = false;
+-
+-	return NL_STOP;
+-}
+-
+-
+-static int cb_linklocal_error(_o_unused struct sockaddr_nl *nla, struct nlmsgerr *err,
+-		void *arg)
+-{
+-	struct addr_info *ctxt = (struct addr_info *)arg;
+-
+-	ctxt->pending = false;
+-	ctxt->ret = err->error;
+-
+-	return NL_STOP;
+-}
+-
+-
+-/* Detect link-local IPv6-addresses currently assigned to the given interface */
++/* Detect link-local IPv6 addresses currently assigned to the given interface. */
+ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs)
+ {
+-	struct nl_msg *msg;
+-	struct ifaddrmsg ifa = {
+-		.ifa_family = AF_INET6,
+-		.ifa_prefixlen = 0,
+-		.ifa_flags = 0,
+-		.ifa_scope = 0,
+-		.ifa_index = ifindex,
+-	};
+-	struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
+-	struct addr_info ctxt = {
+-		.ifindex = ifindex,
+-		.af = AF_INET6,
+-		.oaddrs = oaddrs,
+-		.ret = 0,
+-		.pending = true,
+-	};
+-
+-	if (!cb) {
+-		ctxt.ret = -1;
+-		goto out;
+-	}
+-
+-	msg = nlmsg_alloc_simple(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP);
+-
+-	if (!msg) {
+-		ctxt.ret = - 1;
+-		goto out;
+-	}
+-
+-	nlmsg_append(msg, &ifa, sizeof(ifa), 0);
+-
+-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_linklocal_valid, &ctxt);
+-	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_linklocal_finish, &ctxt);
+-	nl_cb_err(cb, NL_CB_CUSTOM, cb_linklocal_error, &ctxt);
+-
+-	ctxt.ret = nl_send_auto_complete(rtnl_socket, msg);
+-	if (ctxt.ret < 0)
+-		goto free;
+-
+-	ctxt.ret = 0;
+-	while (ctxt.pending)
+-		nl_recvmsgs(rtnl_socket, cb);
+-
+-	if (ctxt.ret <= 0)
+-		goto free;
+-
+-free:
+-	nlmsg_free(msg);
+-out:
+-	nl_cb_put(cb);
+-
+-	return ctxt.ret;
++	return get_addrs(ifindex, AF_INET6, oaddrs, cb_linklocal_valid);
+ }
+ 
+ 
+ struct neigh_info {
+ 	int ifindex;
+-	bool pending;
+ 	const struct in6_addr *addr;
+-	int ret;
++	bool found;
+ };
+ 
+ 
+@@ -929,10 +922,12 @@
+ 
+ 	if (hdr->nlmsg_type != RTM_NEWNEIGH)
+ 		return NL_SKIP;
++	if (!nlmsg_valid_hdr(hdr, sizeof(*ndm)))
++		return -NLE_MSG_TRUNC;
+ 
+ 	ndm = NLMSG_DATA(hdr);
+ 	if (ndm->ndm_family != AF_INET6 ||
+-			(ctxt->ifindex && ndm->ndm_ifindex != ctxt->ifindex))
++			(ndm->ndm_ifindex && ndm->ndm_ifindex != ctxt->ifindex))
+ 		return NL_SKIP;
+ 
+ 	if (!(ndm->ndm_flags & NTF_PROXY))
+@@ -942,35 +937,13 @@
+ 	if (!nla_dst)
+ 		return NL_SKIP;
+ 
+-	if (nla_memcmp(nla_dst,ctxt->addr, 16) == 0)
+-		ctxt->ret = 1;
++	if (nla_memcmp(nla_dst, ctxt->addr, sizeof(*ctxt->addr)) == 0)
++		ctxt->found = true;
+ 
+ 	return NL_OK;
+ }
+ 
+ 
+-static int cb_proxy_neigh_finish(_o_unused struct nl_msg *msg, void *arg)
+-{
+-	struct neigh_info *ctxt = (struct neigh_info *)arg;
+-
+-	ctxt->pending = false;
+-
+-	return NL_STOP;
+-}
+-
+-
+-static int cb_proxy_neigh_error(_o_unused struct sockaddr_nl *nla, struct nlmsgerr *err,
+-		void *arg)
+-{
+-	struct neigh_info *ctxt = (struct neigh_info *)arg;
+-
+-	ctxt->pending = false;
+-	ctxt->ret = err->error;
+-
+-	return NL_STOP;
+-}
+-
+-/* Detect an IPV6-address proxy neighbor for the given interface */
+ int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr)
+ {
+ 	struct nl_msg *msg;
+@@ -979,47 +952,26 @@
+ 		.ndm_flags = NTF_PROXY,
+ 		.ndm_ifindex = ifindex,
+ 	};
+-	struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
+ 	struct neigh_info ctxt = {
+ 		.ifindex = ifindex,
+ 		.addr = addr,
+-		.ret = 0,
+-		.pending = true,
+ 	};
++	int ret;
+ 
+-	if (!cb) {
+-		ctxt.ret = -1;
+-		goto out;
+-	}
+-
+-	msg = nlmsg_alloc_simple(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_MATCH);
+-
+-	if (!msg) {
+-		ctxt.ret = -1;
+-		goto out;
+-	}
+-
+-	nlmsg_append(msg, &ndm, sizeof(ndm), 0);
+-	nla_put(msg, NDA_DST, sizeof(*addr), addr);
+-
+-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_proxy_neigh_valid, &ctxt);
+-	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_proxy_neigh_finish, &ctxt);
+-	nl_cb_err(cb, NL_CB_CUSTOM, cb_proxy_neigh_error, &ctxt);
+-
+-	ctxt.ret = nl_send_auto_complete(rtnl_socket, msg);
+-	if (ctxt.ret < 0)
+-		goto free;
+-
+-	ctxt.ret = 0;
+-	while (ctxt.pending)
+-		nl_recvmsgs(rtnl_socket, cb);
+-
+-free:
++	/* NLM_F_MATCH requests a table dump. Ask for the exact key and
++	 * treat only a negative lookup as permission to install a proxy. */
++	msg = nlmsg_alloc_simple(RTM_GETNEIGH, NLM_F_REQUEST);
++	if (!msg)
++		return -NLE_NOMEM;
++	ret = nlmsg_append(msg, &ndm, sizeof(ndm), 0);
++	if (!ret)
++		ret = nla_put(msg, NDA_DST, sizeof(*addr), addr);
++	if (!ret)
++		ret = rtnl_request(msg, cb_proxy_neigh_valid, &ctxt);
+ 	nlmsg_free(msg);
+-out:
+-	nl_cb_put(cb);
+-
+-	return ctxt.ret;
++	if (ret)
++		return ret == -NLE_OBJ_NOTFOUND ? 0 : ret;
++	return ctxt.found ? 1 : -NLE_OBJ_MISMATCH;
+ }
+ 
+ 
+@@ -1053,13 +1005,9 @@
+ 	if (gw)
+ 		nla_put(msg, RTA_GATEWAY, sizeof(*gw), gw);
+ 
+-	ret = nl_send_auto_complete(rtnl_socket, msg);
++	ret = rtnl_request(msg, NULL, NULL);
+ 	nlmsg_free(msg);
+-
+-	if (ret < 0)
+-		return ret;
+-
+-	return nl_wait_for_ack(rtnl_socket);
++	return ret;
+ }
+ 
+ 
+@@ -1102,13 +1050,9 @@
+ 
+ 	nla_put(msg, NDA_DST, sizeof(*addr), addr);
+ 
+-	ret = nl_send_auto_complete(rtnl_socket, msg);
++	ret = rtnl_request(msg, NULL, NULL);
+ 	nlmsg_free(msg);
+-
+-	if (ret < 0)
+-		return ret;
+-
+-	return nl_wait_for_ack(rtnl_socket);
++	return ret;
+ }
+ 
+ 
+@@ -1128,11 +1072,11 @@
+ 	if (add)
+ 		flags |= NLM_F_REPLACE | NLM_F_CREATE;
+ 
+-	msg = nlmsg_alloc_simple(add ? RTM_NEWADDR : RTM_DELADDR, 0);
++	msg = nlmsg_alloc_simple(add ? RTM_NEWADDR : RTM_DELADDR, flags);
+ 	if (!msg)
+ 		return -1;
+ 
+-	nlmsg_append(msg, &ifa, sizeof(ifa), flags);
++	nlmsg_append(msg, &ifa, sizeof(ifa), 0);
+ 	nla_put(msg, IFA_LOCAL, v6 ? 16 : 4, &oaddr->addr);
+ 	if (v6) {
+ 		struct ifa_cacheinfo cinfo = {
+@@ -1173,13 +1117,9 @@
+ 			nla_put_u32(msg, IFA_BROADCAST, oaddr->broadcast.s_addr);
+ 	}
+ 
+-	ret = nl_send_auto_complete(rtnl_socket, msg);
++	ret = rtnl_request(msg, NULL, NULL);
+ 	nlmsg_free(msg);
+-
+-	if (ret < 0)
+-		return ret;
+-
+-	return nl_wait_for_ack(rtnl_socket);
++	return ret;
+ }
+ 
+ void netlink_dump_neigh_table(const bool proxy)

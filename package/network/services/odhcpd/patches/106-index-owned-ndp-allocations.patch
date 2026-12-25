@@ -1,0 +1,169 @@
+--- a/src/ndp.c
++++ b/src/ndp.c
+@@ -64,7 +64,7 @@
+ };
+ 
+ struct ndp_allocation {
+-	struct list_head head;
++	struct avl_node avl;
+ 	struct in6_addr addr;
+ 	int ifindex;
+ 	uint32_t metric;
+@@ -72,9 +72,22 @@
+ 	bool wanted;
+ };
+ 
++static int ndp_allocation_cmp(const void *ka, const void *kb, _o_unused void *ptr)
++{
++	const struct ndp_allocation *a = ka, *b = kb;
++
++	if (a->ifindex != b->ifindex)
++		return a->ifindex < b->ifindex ? -1 : 1;
++	if (a->metric != b->metric)
++		return a->metric < b->metric ? -1 : 1;
++	return memcmp(&a->addr, &b->addr, sizeof(a->addr));
++}
++
+ static LIST_HEAD(ndp_runtimes);
+ static LIST_HEAD(ndp_sources);
+-static LIST_HEAD(ndp_allocations);
++/* Metrics distinguish proxies (0), probes (128) and learned routes (1024).
++ * A probe may overlap another probe awaiting a withdrawal retry. */
++static AVL_TREE(ndp_allocations, ndp_allocation_cmp, true, NULL);
+ static void ndp_reconcile(void);
+ static void ndp_retry_cb(struct uloop_timeout *timeout);
+ static void ndp_update_cb(struct uloop_timeout *timeout);
+@@ -115,16 +128,19 @@
+ 
+ static void ndp_want(const struct in6_addr *addr, int ifindex, bool proxy, bool create)
+ {
++	const struct ndp_allocation key = {
++		.addr = *addr,
++		.ifindex = ifindex,
++		.metric = proxy ? 0 : 1024,
++		.proxy = proxy,
++	};
+ 	struct ndp_allocation *allocation;
+ 	int ret;
+ 
+-	list_for_each_entry(allocation, &ndp_allocations, head) {
+-		if (allocation->ifindex == ifindex && allocation->proxy == proxy &&
+-		    allocation->metric == (proxy ? 0 : 1024) &&
+-		    !memcmp(&allocation->addr, addr, sizeof(*addr))) {
+-			allocation->wanted = true;
+-			return;
+-		}
++	allocation = avl_find_element(&ndp_allocations, &key, allocation, avl);
++	if (allocation) {
++		allocation->wanted = true;
++		return;
+ 	}
+ 
+ 	if (!create)
+@@ -142,14 +158,14 @@
+ 		}
+ 	}
+ 
+-	allocation = calloc(1, sizeof(*allocation));
++	allocation = malloc(sizeof(*allocation));
+ 	if (!allocation) {
+ 		ndp_retry_needed = true;
+ 		return;
+ 	}
+ 
+ 	ret = proxy ? netlink_setup_proxy_neigh(addr, ifindex, true) :
+-		netlink_setup_route_owned(addr, 128, ifindex, NULL, 1024, true);
++		netlink_setup_route_owned(addr, 128, ifindex, NULL, key.metric, true);
+ 	if (ret) {
+ 		if (ret != -NLE_EXIST)
+ 			ndp_retry_needed = true;
+@@ -157,12 +173,10 @@
+ 		return;
+ 	}
+ 
+-	allocation->addr = *addr;
+-	allocation->ifindex = ifindex;
+-	allocation->metric = proxy ? 0 : 1024;
+-	allocation->proxy = proxy;
++	*allocation = key;
+ 	allocation->wanted = true;
+-	list_add_tail(&allocation->head, &ndp_allocations);
++	allocation->avl.key = allocation;
++	avl_insert(&ndp_allocations, &allocation->avl);
+ }
+ 
+ static void ndp_mark_demand(bool create)
+@@ -196,7 +210,7 @@
+ 		return false;
+ 	}
+ 
+-	list_del(&allocation->head);
++	avl_delete(&ndp_allocations, &allocation->avl);
+ 	free(allocation);
+ 	return true;
+ }
+@@ -208,13 +222,13 @@
+ 	uloop_timeout_cancel(&ndp_update);
+ 	ndp_retry_needed = false;
+ 
+-	list_for_each_entry(allocation, &ndp_allocations, head)
++	avl_for_each_element(&ndp_allocations, allocation, avl)
+ 		allocation->wanted = false;
+ 	ndp_mark_demand(false);
+ 
+ 	/* Retire old routes before creating replacements, including when an
+ 	 * address moves between interfaces. Keep failed withdrawals for retry. */
+-	list_for_each_entry_safe(allocation, next, &ndp_allocations, head) {
++	avl_for_each_element_safe(&ndp_allocations, allocation, avl, next) {
+ 		if (allocation->wanted)
+ 			continue;
+ 
+@@ -231,6 +245,15 @@
+ 	}
+ }
+ 
++static void ndp_forget(struct ndp_source *source, unsigned int reason)
++{
++	source->reasons &= ~reason;
++	if (!source->reasons) {
++		list_del(&source->head);
++		free(source);
++	}
++}
++
+ static bool ndp_observe(struct ndp_runtime *runtime, const struct in6_addr *addr,
+ 		unsigned int reason, bool add)
+ {
+@@ -260,12 +283,7 @@
+ 	if (add)
+ 		found->reasons |= reason;
+ 	else
+-		found->reasons &= ~reason;
+-
+-	if (!found->reasons) {
+-		list_del(&found->head);
+-		free(found);
+-	}
++		ndp_forget(found, reason);
+ 	return true;
+ }
+ 
+@@ -308,7 +326,7 @@
+ 	/* Refresh local-address reasons without losing learned-neighbour reasons. */
+ 	list_for_each_entry_safe(source, next, &ndp_sources, head)
+ 		if (source->runtime == runtime)
+-			ndp_observe(runtime, &source->addr, NDP_SOURCE_ADDR, false);
++			ndp_forget(source, NDP_SOURCE_ADDR);
+ 	for (ssize_t i = 0; i < count; i++)
+ 		if (addrs[i].valid_lt > (uint32_t)now)
+ 			ndp_observe(runtime, &addrs[i].addr.in6, NDP_SOURCE_ADDR, true);
+@@ -653,7 +671,8 @@
+ 		allocation->addr = *addr;
+ 		allocation->ifindex = iface->ifindex;
+ 		allocation->metric = 128;
+-		list_add_tail(&allocation->head, &ndp_allocations);
++		allocation->avl.key = allocation;
++		avl_insert(&ndp_allocations, &allocation->avl);
+ 	}
+ 
+ 	/* Use link-local address as source for RFC 4861 compliance and macOS compatibility. */
