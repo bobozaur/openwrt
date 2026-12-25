@@ -255,7 +255,12 @@ led_turnon() {
 	led_turnoff || return $?
 	[ "$(uci -q get system.@system[-1].leds_off)" != 1 ] || return 0
 	. /etc/diag.sh
-	set_led_state done || return $?
+	if type set_led_state >/dev/null 2>&1; then
+		set_led_state done || return $?
+	else
+		# Target-specific diag.sh implementations expose only set_state.
+		set_state done || return $?
+	fi
 	led_start
 }
 
