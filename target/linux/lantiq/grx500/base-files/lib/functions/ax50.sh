@@ -94,11 +94,11 @@ ax50_check_running_root() {
 
 ax50_check_bootenv() {
 	# Reject invalid/default environments before asking fw_setenv to write.
-	[ "$(fw_printenv -n bootcmd)" = 'run flash_flash' ] &&
-	[ "$(fw_printenv -n check_image0)" = 'run switchbankA' ] &&
-	[ "$(fw_printenv -n check_image1)" = 'run switchbankB;setenv update_chk 0;save' ] &&
-	[ "$(fw_printenv -n check_image2)" = 'run switchbankB' ] &&
-	[ "$(fw_printenv -n check_image3)" = 'run switchbankA;setenv update_chk 2;save' ]
+	[ "$(fw_printenv "$@" -n bootcmd)" = 'run flash_flash' ] &&
+	[ "$(fw_printenv "$@" -n check_image0)" = 'run switchbankA' ] &&
+	[ "$(fw_printenv "$@" -n check_image1)" = 'run switchbankB;setenv update_chk 0;save' ] &&
+	[ "$(fw_printenv "$@" -n check_image2)" = 'run switchbankB' ] &&
+	[ "$(fw_printenv "$@" -n check_image3)" = 'run switchbankA;setenv update_chk 2;save' ]
 }
 
 # Initial installation additionally pins the recorded OEM command bodies. This

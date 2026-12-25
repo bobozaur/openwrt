@@ -38,16 +38,17 @@ do_mount_root() {
 	boot_run_hook preinit_mount_root
 	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
 		echo "- config restore -"
-		cp /etc/passwd /etc/group /etc/shadow /tmp
+		cp /etc/passwd /etc/group /etc/shadow /tmp || pi_restore_failed=1
 		cd /
 		[ ! -f /sysupgrade.tgz ] || tar xzf /sysupgrade.tgz || pi_restore_failed=1
 		[ ! -f /tmp/sysupgrade.tar ] || tar xf /tmp/sysupgrade.tar || pi_restore_failed=1
-		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
-		missing_lines /tmp/group /etc/group >> /etc/group
-		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
+		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd || pi_restore_failed=1
+		missing_lines /tmp/group /etc/group >> /etc/group || pi_restore_failed=1
+		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow || pi_restore_failed=1
 		rm /tmp/passwd /tmp/group /tmp/shadow
 		# Prevent configuration corruption on a power loss
-		sync
+		sync || pi_restore_failed=1
+		[ "$pi_restore_failed" = 1 ] || pi_restore_complete=1
 	}
 }
 

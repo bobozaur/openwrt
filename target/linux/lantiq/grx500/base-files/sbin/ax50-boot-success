@@ -48,7 +48,7 @@ ax50_confirm_boot() {
 	*) return 1 ;;
 	esac
 	ax50_check_bootenv || return 1
-	[ ! -e /tmp/ax50-restore-failed ] &&
+	[ -f /tmp/ax50-restore-ready ] &&
 		ax50_check_layout && ax50_check_running_root &&
 		mac=$(ax50_factory_mac) &&
 		ax50_check_board_identity "$mac" &&
