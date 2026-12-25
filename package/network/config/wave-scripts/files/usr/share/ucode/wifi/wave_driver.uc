@@ -104,6 +104,9 @@ function setup(data) {
 	config.he_bss_color = 4;
 	if (config.frag)
 		return fail('WAVE_FRAG_UNSUPPORTED');
+	// Zero is the firmware's automatic sentinel, never a user power limit.
+	if (config.txpower != null && (config.txpower < 1 || config.txpower > 4095))
+		return fail('WAVE_TXPOWER_UNSUPPORTED');
 	if (config.radio != null && config.radio >= 0)
 		return fail('WAVE_MULTIRADIO_INDEX_UNSUPPORTED');
 	if (config.band != '2g' && config.band != '5g')
@@ -163,9 +166,7 @@ function setup(data) {
 		let mode = v.config.mode;
 		let phy = radio[mode].phy;
 		let prefix = config.ifname_prefix ?? (phy + '-');
-		let mode_idx = idx[mode]++;
-		let primary = mode_idx == 0;
-		v.config.ifname ??= `${prefix}${mode}${mode_idx}`;
+		let primary = iface.assign_name(v.config, prefix, idx) == 0;
 		validate('iface', v.config);
 		for (let _, sta in v.stas)
 			validate('station', sta.config);

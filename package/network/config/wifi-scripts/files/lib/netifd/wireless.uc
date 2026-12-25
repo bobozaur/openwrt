@@ -195,6 +195,8 @@ function config_init(uci)
 			continue;
 
 		let list = sections[substr(type, 5)];
+		// Moving an unrelated UCI section must not change VIF ownership.
+		delete data['.index'];
 		if (list)
 			list[name] = data;
 	}

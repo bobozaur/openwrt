@@ -1,0 +1,32 @@
+Subject: [PATCH] wave: route station power settings to the shared radio
+
+The AP and station wiphys share one physical transmitter. Keep the
+persistent user ceiling independent of the temporary mac80211 limit
+which expires when the station goes idle.
+
+--- a/wireless/driver/linux/mac80211.c
++++ b/wireless/driver/linux/mac80211.c
+@@ -570,3 +570,13 @@
++static int wv_mac80211_set_txpower(struct ieee80211_hw *hw, int radio_idx,
++                                  enum nl80211_tx_power_setting type, int mbm)
++{
++  wv_mac80211_t *mac80211 = __wv_ieee80211_hw_get_mac80211(hw);
++
++  if (radio_idx >= 0)
++    return -EOPNOTSUPP;
++  return wave_radio_tx_power_set(mac80211->radio, type, mbm);
++}
++
+ static int wv_mac80211_get_txpower(struct ieee80211_hw *hw,
+                                   struct ieee80211_vif *vif,
+                                   unsigned int link_id, int *dbm)
+@@ -2859,7 +2869,8 @@
+   .start                    = _wv_ieee80211_op_start,
+   .stop                     = _wv_ieee80211_op_stop,
+   .config                   = _wv_ieee80211_op_config,
+-  .get_txpower               = wv_mac80211_get_txpower,
++  .set_txpower              = wv_mac80211_set_txpower,
++  .get_txpower              = wv_mac80211_get_txpower,
+   .add_interface            = _wv_ieee80211_op_add_interface,
+   .remove_interface         = _wv_ieee80211_op_remove_interface,
+   .configure_filter         = _wv_ieee80211_op_configure_filter,

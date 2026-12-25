@@ -375,6 +375,23 @@ function macaddr_random() {
 	return join(":", map(addr, (v) => sprintf("%02x", v)));
 }
 
+// Reserve both names before enumerating the next VIF. An automatic OWE
+// transition adds an open partner BSS to the same hostapd configuration.
+export function assign_name(config, prefix, idx) {
+	let mode = config.mode;
+	idx[mode] ??= 0;
+	let n = idx[mode]++;
+
+	if (!config.ifname)
+		config.ifname = `${prefix}${mode}${n}`;
+	if (mode == 'ap' && config.encryption == 'owe' && config.owe_transition) {
+		let partner = idx[mode]++;
+		if (!config.owe_transition_ifname)
+			config.owe_transition_ifname = `${prefix}${mode}${partner}`;
+	}
+	return n;
+}
+
 export function prepare(data) {
 	if (!data.macaddr) {
 		data.default_macaddr = true;

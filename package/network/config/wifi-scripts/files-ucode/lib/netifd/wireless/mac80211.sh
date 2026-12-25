@@ -228,16 +228,7 @@ function setup() {
 
 	for (let k, v in data.interfaces) {
 		let mode = v.config.mode;
-		idx[mode] ??= 0;
-		let mode_idx = idx[mode]++;
-
-		if (!v.config.ifname)
-			v.config.ifname = data.ifname_prefix + mode + mode_idx;
-
-		if (v.config.encryption == 'owe' && v.config.owe_transition) {
-			mode_idx = idx[mode]++;
-			v.config.owe_transition_ifname = data.ifname_prefix + mode + mode_idx;
-		}
+		iface.assign_name(v.config, data.ifname_prefix, idx);
 
 		switch (mode) {
 		case 'ap':
