@@ -1319,17 +1319,23 @@ static void grx500_writeback_work(struct work_struct *work)
 	grx500_schedule_ready(eth);
 }
 
+struct grx500_rx_stats {
+	u32 packets, bytes, dropped, errors;
+};
+
 static int grx500_receive(struct grx500_eth *eth, int budget)
 {
+	struct grx500_rx_stats rx[ARRAY_SIZE(eth->board->netdev)] = {};
+	unsigned int port;
 	int received;
 
 	for (received = 0; received < budget; received++) {
 		unsigned int index = eth->rx_next, length, offset, source;
 		struct grx500_desc *desc = &eth->memory->rx[index];
 		struct grx500_eth *ingress = eth;
+		struct grx500_rx_stats *stats;
 		struct sk_buff *skb = NULL;
 		u32 status = be32_to_cpu(READ_ONCE(desc->status));
-		unsigned long flags;
 		const u8 *frame;
 		bool valid;
 
@@ -1377,17 +1383,16 @@ static int grx500_receive(struct grx500_eth *eth, int budget)
 				skb->protocol = eth_type_trans(skb, ingress->netdev);
 			}
 		}
-		/* Account by the original ingress, not the DMA transporting a miss. */
-		spin_lock_irqsave(&ingress->lock, flags);
+		/* A LAN miss may arrive on the WAN ring. */
+		stats = &rx[ingress->wan];
 		if (skb) {
-			ingress->stats.rx_packets++;
-			ingress->stats.rx_bytes += length;
+			stats->packets++;
+			stats->bytes += length;
 		} else {
-			ingress->stats.rx_dropped++;
+			stats->dropped++;
 			if (!valid)
-				ingress->stats.rx_errors++;
+				stats->errors++;
 		}
-		spin_unlock_irqrestore(&ingress->lock, flags);
 		if (!valid)
 			dev_warn_ratelimited(eth->device,
 					     "invalid RX descriptor or PMAC %08x\n", status);
@@ -1395,6 +1400,24 @@ static int grx500_receive(struct grx500_eth *eth, int budget)
 		WRITE_ONCE(eth->rx_next, (index + 1) % RX_COUNT);
 		if (skb)
 			napi_gro_receive(&eth->napi, skb);
+	}
+
+	/* Both NAPI instances can account for LAN. Take the shared TX/IRQ
+	 * lock once per active ingress, outside the packet loop and GRO.
+	 */
+	for (port = 0; port < ARRAY_SIZE(rx); port++) {
+		struct grx500_eth *ingress;
+		unsigned long flags;
+
+		if (!rx[port].packets && !rx[port].dropped)
+			continue;
+		ingress = netdev_priv(eth->board->netdev[port]);
+		spin_lock_irqsave(&ingress->lock, flags);
+		ingress->stats.rx_packets += rx[port].packets;
+		ingress->stats.rx_bytes += rx[port].bytes;
+		ingress->stats.rx_dropped += rx[port].dropped;
+		ingress->stats.rx_errors += rx[port].errors;
+		spin_unlock_irqrestore(&ingress->lock, flags);
 	}
 	return received;
 }
