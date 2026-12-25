@@ -424,6 +424,9 @@ restart()
 	# service also kills the restart caller, so PID1 must own stop and start.
 	# An additive update registers the trigger even while stopped without
 	# replacing any current instance or applying changed configuration here.
+	service_data() {
+		json_add_boolean restart_pending 1
+	}
 	procd_open_service "${NAME}" "$initscript"
 	procd_close_service add || return $?
 	ubus call service event '{ "type": "dropbear.restart", "data": {} }'
@@ -432,6 +435,10 @@ restart()
 restart_service()
 {
 	# procd's queued command survives removal of the service and its triggers.
+	# A later stop clears service data immediately, even while instances exit.
+	# rc.common holds the service lock across this check and the restart.
+	[ "$(ubus call service list '{"name":"dropbear"}' |
+		jsonfilter -e '@.dropbear.data.restart_pending')" = true ] || return 0
 	stop
 	start
 }
