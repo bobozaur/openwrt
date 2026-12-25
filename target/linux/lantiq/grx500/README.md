@@ -52,6 +52,10 @@ bridge forwarding decisions. The driver falls back to software for unsupported
 rules, hash collisions and exhausted hardware resources. Its 4,096 hash slots
 share 120 resource entries, with further limits on MAC addresses and MTUs.
 
+Linux CPU 0 and CPU 1 run on physical VPE 0 and VPE 2, one per core.
+Use Linux CPU numbers for affinity and packet steering. The other hardware
+threads are outside the port's boot and interrupt configuration.
+
 Measure a forwarded connection between two external hosts. Compare
 `ethtool -S wan | grep pae_` before and during a sustained transfer.
 `pae_add_accepted` counts admissions, `pae_active_sessions` counts live
@@ -64,7 +68,8 @@ keeping offload enabled. Keep the same policy and endpoints for comparisons.
 WAVE600 uses the Linux wireless data path. Its vendor fastpath requires a
 separate DirectConnect integration. The current driver rejects nonzero
 `fastpath` and `rcvry_on` module parameters at probe; changing those options
-prevents radio initialization.
+prevents radio initialization. Keep `dual_pci=0` as well. This profile gives
+one PCIe endpoint ownership of DMA and keeps the auxiliary link disabled.
 
 VPN processing has separate requirements:
 
