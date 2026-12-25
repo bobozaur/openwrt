@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wave-scripts
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -13,7 +13,7 @@ define Package/wave-scripts
   CATEGORY:=Network
   TITLE:=WAVE radio configuration support
   DEPENDS:=+wifi-scripts +iw +kmod-wave +hostapd-common +@WIFI_SCRIPTS_UCODE
-  EXTRA_DEPENDS:=hostapd-common (>=2026.08.07~831364bf-r10), wifi-scripts (>=1.0-r9)
+  EXTRA_DEPENDS:=hostapd-common (>=2026.08.07~831364bf-r30), wifi-scripts (>=1.0-r19)
   PKGARCH:=all
 endef
 

@@ -563,6 +563,19 @@ function wdev_set_data(wdev, vif, vlan, data)
 		config: cur.config,
 	};
 
+	if (cur_type == "vif") {
+		// The OWE transition BSS is a second AP netdevice under the same
+		// UCI section. Track it through setup, hotplug and teardown, with
+		// a separate key outside the "<vif>/<vlan>" namespace.
+		let partner = key + "/owe/transition";
+		delete wdev.handler_data[partner];
+		if (cur.config.mode == "ap" && data.ifname && data.owe_transition_ifname)
+			wdev.handler_data[partner] = {
+				...wdev.handler_data[key],
+				ifname: data.owe_transition_ifname,
+			};
+	}
+
 	return 0;
 }
 

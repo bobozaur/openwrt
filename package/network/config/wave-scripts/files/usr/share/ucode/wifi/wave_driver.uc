@@ -3,6 +3,7 @@
 
 import { log, wiphy_info, wiphy_band } from 'wifi.common';
 import { validate } from 'wifi.validate';
+import * as ap from 'wifi.ap';
 import * as hostapd from 'wifi.hostapd';
 import * as supplicant from 'wifi.supplicant';
 import * as iface from 'wifi.iface';
@@ -199,7 +200,10 @@ function setup(data) {
 		}
 		// The Linux bridge owns all bridged data forwarding for WAVE, including
 		// same-BSS traffic when multicast conversion is disabled.
-		netifd.set_vif(name, v.config.ifname, { bridge_forwarding: mode == 'ap' });
+		let link_data = { bridge_forwarding: mode == 'ap' };
+		if (mode == 'ap' && ap.owe_transition(v.config, config.band))
+			link_data.owe_transition_ifname = v.config.owe_transition_ifname;
+		netifd.set_vif(name, v.config.ifname, link_data);
 		if (mode == 'sta' && type(supplicant.generate(supplicant_data, sta_data, v)) != 'object')
 			return 1;
 	}
