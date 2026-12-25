@@ -36,6 +36,11 @@ ax50_restore() {
 	elif [ "$pi_restore_complete" = 1 ] && ! grep -Fxq "$action" /etc/inittab; then
 		printf '\n%s\n' "$action" >> /etc/inittab || pi_restore_failed=1
 	fi
+	# Bare sync cannot report writeback errors. Check the files modified
+	# after extraction, including the confirmation command itself.
+	if [ "$pi_restore_complete" = 1 ]; then
+		fsync /etc/passwd /etc/group /etc/shadow /etc/inittab /etc || pi_restore_failed=1
+	fi
 
 	# rcS removes the archive before procd runs the confirmation action.
 	[ "$pi_restore_failed" != 1 ] && touch /tmp/ax50-restore-ready && return 0

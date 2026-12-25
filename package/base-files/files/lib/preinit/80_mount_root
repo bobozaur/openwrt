@@ -2,16 +2,12 @@
 # Copyright (C) 2010 Vertical Communications
 
 missing_lines() {
-	local file1 file2 line
-	file1="$1"
-	file2="$2"
-	oIFS="$IFS"
-	IFS=":"
-	while read line; do
-		set -- $line
-		grep -q "^$1:" "$file2" || echo "$line"
-	done < "$file1"
-	IFS="$oIFS"
+	local line
+	while IFS= read -r line; do
+		grep -q "^${line%%:*}:" "$2" && continue
+		[ "$?" = 1 ] || return 1
+		printf '%s\n' "$line" || return 1
+	done < "$1"
 }
 
 # Rootfs mount options can be passed by declaring in the kernel
