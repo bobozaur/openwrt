@@ -7,7 +7,7 @@ RAMFS_COPY_BIN='mktemp'
 
 AX50_IMAGE_DIR=sysupgrade-tplink_archer-ax50-v1
 
-platform_check_image() {
+ax50_check_image() {
 	local image="$1" list entry count size magic
 	[ "$(board_name)" = tplink,archer-ax50-v1 ] || return 1
 	list=$(tar -tf "$image") || return 1
@@ -30,10 +30,28 @@ platform_check_image() {
 		*) return 1 ;;
 		esac
 	done
+	return 0
+}
+
+ax50_check_upgrade() {
+	local bank selector
+	bank=$(ax50_running_bank) && ax50_check_layout &&
+		ax50_check_lower_root && ax50_check_bootenv &&
+		selector=$(fw_printenv -n update_chk) || return 1
+	case "$bank:$selector" in
+	A:0|B:2) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+platform_check_image() {
+	# A malformed archive or an unidentified fallback is never forceable.
+	ax50_check_image "$1" || return 74
 	if ax50_is_initial_install; then
-		ax50_check_initial_layout && ax50_check_initial_bootenv
+		notify_firmware_no_backup
+		ax50_check_initial_layout && ax50_check_initial_bootenv || return 74
 	else
-		ax50_check_layout && ax50_check_bootenv
+		ax50_check_upgrade || return 74
 	fi
 }
 
@@ -46,11 +64,7 @@ platform_pre_upgrade() {
 	fi
 	# Identify the confirmed booted SquashFS, including when stock extroot
 	# supplies the writable root. Only the inactive bank is written in stage2.
-	local bank expected
-	bank=$(ax50_running_bank) || exit 1
-	case "$bank" in A) expected=0 ;; B) expected=2 ;; esac
-	ax50_check_lower_root && ax50_check_bootenv &&
-		[ "$(fw_printenv -n update_chk)" = "$expected" ] || exit 1
+	ax50_check_upgrade || exit 1
 }
 
 ax50_volume_unmounted() {
@@ -158,16 +172,7 @@ ax50_initial_install() {
 	)
 }
 
-platform_do_upgrade() {
-	if ax50_is_initial_install; then
-		local install_result
-		ax50_initial_install "$1"
-		install_result=$?
-		# do_stage2 does not inspect a platform hook's return value. Do not
-		# report generic success/reboot after a failed initial transaction.
-		[ "$install_result" = 0 ] || exit "$install_result"
-		return 0
-	fi
+ax50_upgrade() {
 	local bank target kernel root overlay expected dir
 	bank=$(ax50_running_bank) || return 1
 	case "$bank" in
@@ -180,8 +185,8 @@ platform_do_upgrade() {
 		ax50_volume_unmounted "$kernel" && ax50_volume_unmounted "$root" &&
 		ax50_volume_unmounted "$overlay" || return 1
 	dir=$(mktemp -d /tmp/ax50-upgrade.XXXXXX) || return 1
-	# Keep errors inside this subshell fatal. do_stage2 always reboots after
-	# returning, leaving the unchanged stable selector as the fallback.
+	# Check the backup before erasing the inactive overlay.
+	[ -z "$UPGRADE_BACKUP" ] || tar -tzf "$UPGRADE_BACKUP" >/dev/null || return 1
 	(
 		set -e
 		tar -xOf "$1" "$AX50_IMAGE_DIR/root" > "$dir/root"
@@ -203,4 +208,22 @@ platform_do_upgrade() {
 		umount "$dir/overlay"
 		ax50_select_bank "$target" trial
 	)
+}
+
+platform_do_upgrade() {
+	local result
+	# do_stage2 ignores return values. Keep both calls outside conditionals:
+	# ash otherwise suppresses errexit throughout the write transaction.
+	if ax50_is_initial_install; then
+		ax50_initial_install "$1"
+		result=$?
+		[ "$result" = 0 ] || exit "$result"
+	else
+		ax50_upgrade "$1"
+		result=$?
+		if [ "$result" != 0 ]; then
+			nand_do_upgrade_failed
+			exit "$result"
+		fi
+	fi
 }

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+ax50_restore() {
+	local action='null::once:/sbin/ax50-boot-success'
+
+	[ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ] || return 0
+	# sysupgrade keeps inittab even from builds predating trial confirmation.
+	# Migrate after extraction, before procd reads it, retaining local entries.
+	if [ -f /etc/inittab ] && [ ! -L /etc/inittab ] &&
+	   ! grep -Fxq "$action" /etc/inittab; then
+		printf '\n%s\n' "$action" >> /etc/inittab || pi_restore_failed=1
+	fi
+
+	# rcS removes the archive before procd runs the confirmation action.
+	if [ "$pi_restore_failed" = 1 ]; then
+		echo 'AX50: configuration restore failed; cannot confirm trial boot' >&2
+		touch /tmp/ax50-restore-failed
+	fi
+}
+
+boot_hook_add preinit_main ax50_restore

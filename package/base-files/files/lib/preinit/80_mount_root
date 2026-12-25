@@ -40,8 +40,8 @@ do_mount_root() {
 		echo "- config restore -"
 		cp /etc/passwd /etc/group /etc/shadow /tmp
 		cd /
-		[ -f /sysupgrade.tgz ] && tar xzf /sysupgrade.tgz
-		[ -f /tmp/sysupgrade.tar ] && tar xf /tmp/sysupgrade.tar
+		[ ! -f /sysupgrade.tgz ] || tar xzf /sysupgrade.tgz || pi_restore_failed=1
+		[ ! -f /tmp/sysupgrade.tar ] || tar xf /tmp/sysupgrade.tar || pi_restore_failed=1
 		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
 		missing_lines /tmp/group /etc/group >> /etc/group
 		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow

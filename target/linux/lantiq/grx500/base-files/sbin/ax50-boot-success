@@ -19,51 +19,47 @@ ax50_board_label() {
 	esac
 }
 
-ax50_check_board_identity() (
-	local mac="$1" label stage result=1
+ax50_check_board_identity() {
+	local mac="$1" label
 	# A valid conflicting identity must fail, never be regenerated away.
 	if label=$(ax50_board_label /etc/board.json); then
 		[ "$label" = "$mac" ]
 		return
 	fi
-	[ ! -L /etc/board.json ] &&
-		{ [ ! -e /etc/board.json ] || [ -f /etc/board.json ]; } || return 1
-
-	# board.json is generated metadata. Regenerate through the native owner
-	# at a private path, then publish only after the factory comparison.
-	# Staging on /etc keeps the final rename on the same filesystem.
-	stage=$(mktemp -d /etc/.ax50-board.XXXXXX) || return 1
-	trap 'rm -f "$stage/board.json" "$stage/.board.json.tmp"; rmdir "$stage"' EXIT
-	trap 'exit 1' HUP INT TERM
-	if /bin/board_detect "$stage/board.json" &&
-		label=$(ax50_board_label "$stage/board.json") &&
-		[ "$label" = "$mac" ] &&
-		mv -f "$stage/board.json" /etc/board.json; then
-		result=0
+	# board_detect owns both board-base.json and the runtime symlink.
+	if [ -L /etc/board.json ]; then
+		[ "$(readlink /etc/board.json)" = /tmp/sysinfo/board.json ] || return 1
+	elif [ -e /etc/board.json ] && [ ! -f /etc/board.json ]; then
+		return 1
 	fi
-	rm -f "$stage/board.json" "$stage/.board.json.tmp" || result=1
-	rmdir "$stage" || result=1
-	trap - EXIT HUP INT TERM
-	return "$result"
-)
+	/bin/board_detect -f &&
+		label=$(ax50_board_label /etc/board.json) && [ "$label" = "$mac" ]
+}
 
 ax50_confirm_boot() {
-	local bank expected mac
+	local bank selector mac
 	bank=$(ax50_running_bank) || return 1
+	selector=$(fw_printenv -n update_chk) || return 1
+	# Only an opposite stable fallback proves U-Boot consumed a trial.
+	# An unreadable environment on a normal boot must not cause a reboot loop.
+	case "$bank:$selector" in
+	A:0|B:2) return 0 ;;
+	A:2|B:0) ;;
+	*) return 1 ;;
+	esac
 	ax50_check_bootenv || return 1
-	case "$bank" in A) expected=0 ;; B) expected=2 ;; esac
-	# A confirmed bank retains ordinary extroot and RAM-overlay recovery.
-	# Strict trial acceptance applies only while the other bank is fallback.
-	[ "$(fw_printenv -n update_chk)" = "$expected" ] &&
-		[ "$(fw_printenv -n loadaddr)" = 0x82000000 ] && return 0
-	ax50_check_layout && ax50_check_running_root &&
+	[ ! -e /tmp/ax50-restore-failed ] &&
+		ax50_check_layout && ax50_check_running_root &&
 		mac=$(ax50_factory_mac) &&
 		ax50_check_board_identity "$mac" &&
-		ax50_select_bank "$bank" stable
+		ax50_select_bank "$bank" stable && return 0
+
+	logger -t ax50 'Trial boot failed; rebooting to the fallback bank'
+	reboot -f
+	exit 1
 }
 
 ax50_confirm_boot && exit 0
 
-logger -t ax50 'Cannot confirm the running bank'
-reboot -f
+logger -t ax50 'Unknown boot state; leaving the boot selector unchanged'
 exit 1

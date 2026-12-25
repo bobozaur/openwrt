@@ -116,7 +116,7 @@ ax50_check_initial_bootenv() {
 }
 
 ax50_select_bank() {
-	local value script result
+	local value script result=0 selector
 	case "$1:$2" in
 	A:stable) value=0 ;;
 	B:trial) value=1 ;;
@@ -125,15 +125,19 @@ ax50_select_bank() {
 	*) return 1 ;;
 	esac
 	ax50_check_bootenv || return 1
-	[ "$(fw_printenv -n update_chk)" = "$value" ] &&
+	selector=$(fw_printenv -n update_chk) || return 1
+	[ "$selector" = "$value" ] &&
 		[ "$(fw_printenv -n loadaddr)" = 0x82000000 ] && return 0
+	case "$selector:$value" in
+	0:1|0:2|2:3|2:0) ;;
+	*) return 1 ;;
+	esac
 	script=$(mktemp /tmp/ax50-env.XXXXXX) || return 1
 	printf 'update_chk %s\nloadaddr 0x82000000\n' "$value" > "$script" || {
 		rm -f "$script"
 		return 1
 	}
-	fw_setenv -s "$script"
-	result=$?
+	fw_setenv -s "$script" || result=$?
 	rm -f "$script"
 	[ "$result" = 0 ] &&
 	[ "$(fw_printenv -n update_chk)" = "$value" ] &&
