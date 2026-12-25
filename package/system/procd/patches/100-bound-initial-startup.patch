@@ -29,7 +29,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +#endif
 --- /dev/null
 +++ b/boot_timeout.c
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +#include <sys/reboot.h>
 +#include <errno.h>
@@ -51,7 +51,8 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +
 +static void boot_timeout_expired(int signal)
 +{
-+	if (!armed)
++	/* OpenWrt preinit deliberately waits here for manual recovery. */
++	if (!armed || !access("/tmp/.failsafe", F_OK))
 +		return;
 +
 +	/* Do not depend on the event loop, rcS, sync(), or shutdown services. */
