@@ -1,0 +1,53 @@
+Subject: [PATCH] uci: reject colliding additions at commit and propagate read errors
+
+Two independent cursors can generate the same anonymous section name.
+During checked replay the section must still be absent at the ADD, or
+the following options will modify someone else's newly created section.
+Leave normal reads and historical best-effort commits unchanged.
+
+A read error is not EOF. Propagate it from the shared line reader so
+primary imports, continuation lines and delta filters all release their
+streams instead of retrying the failed read indefinitely.
+
+--- a/delta.c
++++ b/delta.c
+@@ -212,7 +212,7 @@
+ 	return 0;
+ }
+ 
+-static void uci_parse_delta_line(struct uci_context *ctx, struct uci_package *p)
++static void uci_parse_delta_line(struct uci_context *ctx, struct uci_package *p, bool strict)
+ {
+ 	struct uci_ptr ptr;
+ 	int cmd;
+@@ -244,6 +244,10 @@
+ 		UCI_INTERNAL(uci_del_list, ctx, &ptr);
+ 		break;
+ 	case UCI_CMD_ADD:
++		/* Two sessions may allocate the same anonymous name from one
++		 * revision. Never turn the later addition into an update. */
++		if (strict && !ptr.option && uci_lookup_list(&p->sections, ptr.section))
++			UCI_THROW(ctx, UCI_ERR_INVAL);
+ 		UCI_INTERNAL(uci_set, ctx, &ptr);
+ 		if (!ptr.option && ptr.s)
+ 			ptr.s->anonymous = true;
+@@ -281,7 +285,7 @@
+ 		/* Reads can recover partial changes. A checked commit must not
+ 		 * consume edits which no longer apply to the locked revision. */
+ 		UCI_TRAP_SAVE(ctx, error);
+-		uci_parse_delta_line(ctx, p);
++		uci_parse_delta_line(ctx, p, strict);
+ 		UCI_TRAP_RESTORE(ctx);
+ 		changes++;
+ 		continue;
+--- a/file.c
++++ b/file.c
+@@ -60,6 +60,8 @@
+ 		p[0] = 0;
+ 
+ 		p = fgets(p, pctx->bufsz - ofs, pctx->file);
++		if (ferror(pctx->file))
++			UCI_THROW(ctx, UCI_ERR_IO);
+ 		if (!p || !*p)
+ 			return;
+ 
