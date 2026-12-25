@@ -1,0 +1,74 @@
+Subject: [PATCH] uci: keep Revert available for unreadable session edits
+
+Report a pending file with no readable records as an empty change array.
+Keep listing healthy packages and let the ACL-checked session discard
+its own delta independently of the installed configuration. Leave the
+shared, non-session libuci path and Apply exclusion in place.
+
+--- a/uci.c
++++ b/uci.c
+@@ -1410,22 +1410,19 @@
+ 		                        entry->d_name, "read"))
+ 			continue;
+ 
+-		/* A malformed delta may contain no displayable records, but it
+-		 * still has to participate in Revert. Never silently omit I/O errors. */
++		/* An empty array identifies a pending file we cannot display.
++		 * Keep Revert available for it and for the other packages. */
+ 		pending = rpc_uci_pending(entry->d_name);
+ 		if (!pending)
+ 			continue;
+-		if (pending < 0 || uci_load(cursor, entry->d_name, &p))
+-			goto failed;
+ 
+ 		d = blobmsg_open_array(&buf, entry->d_name);
+-
+-		uci_foreach_element(&p->saved_delta, e)
+-			rpc_uci_dump_change(uci_to_delta(e));
+-
++		if (pending > 0 && !uci_load(cursor, entry->d_name, &p)) {
++			uci_foreach_element(&p->saved_delta, e)
++				rpc_uci_dump_change(uci_to_delta(e));
++			uci_unload(cursor, p);
++		}
+ 		blobmsg_close_array(&buf, d);
+-
+-		uci_unload(cursor, p);
+ 	}
+ 
+ 	if (dir)
+@@ -1864,6 +1861,24 @@
+ 	return status;
+ }
+ 
++/* Only rpcd edits this session's savedir. Discard its whole delta even
++ * when the underlying package is unreadable or has been uninstalled. */
++static int
++rpc_uci_discard_session_delta(const char *config)
++{
++	char path[PATH_MAX];
++	struct stat st;
++
++	if (!*config || *config == '.' || strchr(config, '/') ||
++	    snprintf(path, sizeof(path), "%s/%s", cursor->savedir, config) >= sizeof(path))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (lstat(path, &st))
++		return errno == ENOENT ? 0 : UBUS_STATUS_UNKNOWN_ERROR;
++	if (!S_ISREG(st.st_mode) || unlink(path))
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	return 0;
++}
++
+ static int
+ rpc_uci_revert_commit(struct ubus_context *ctx, struct blob_attr *msg, bool commit)
+ {
+@@ -1887,6 +1902,9 @@
+ 	if (commit)
+ 		return rpc_uci_apply_config(ctx, ptr.package, NULL);
+ 
++	if (tb[RPC_C_SESSION])
++		return rpc_uci_discard_session_delta(ptr.package);
++
+ 	if (!uci_lookup_ptr(cursor, &ptr, NULL, true) && ptr.p) {
+ 		uci_revert(cursor, &ptr);
+ 		return rpc_uci_finish(ptr.p, 0);

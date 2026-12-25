@@ -1,0 +1,42 @@
+Subject: [PATCH] uci: fail replay on interrupted multiline edits
+
+The per-line trap also covers continuation reads. A non-strict commit
+must not publish just the records preceding an I/O or allocation failure
+and then truncate the whole delta.
+
+--- a/delta.c
++++ b/delta.c
+@@ -262,7 +262,7 @@
+ 	UCI_THROW(ctx, UCI_ERR_PARSE);
+ }
+ 
+-/* Return the change count, or a negative error on failed strict replay. */
++/* Tolerate bad records on reads, never an incomplete stream. */
+ static int uci_parse_delta(struct uci_context *ctx, FILE *stream, struct uci_package *p, bool strict)
+ {
+ 	struct uci_parse_context *pctx;
+@@ -289,13 +289,13 @@
+ 		changes++;
+ 		continue;
+ error:
+-		if (strict) {
++		if (strict || ctx->err == UCI_ERR_IO || ctx->err == UCI_ERR_MEM) {
+ 			changes = -ctx->err;
+ 			break;
+ 		}
+ 	}
+ 
+-	if (strict && ferror(stream))
++	if (ferror(stream))
+ 		changes = -UCI_ERR_IO;
+ 	uci_cleanup(ctx);
+ 	return changes;
+@@ -314,7 +314,7 @@
+ 	goto done;
+ 
+ failed:
+-	if (strict || stream)
++	if (strict || stream || ctx->err != UCI_ERR_NOTFOUND)
+ 		changes = -ctx->err;
+ done:
+ 	uci_close_stream(stream);
