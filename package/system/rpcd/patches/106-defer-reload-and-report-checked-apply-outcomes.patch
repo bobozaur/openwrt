@@ -1,0 +1,194 @@
+Subject: [PATCH] rpcd: defer reload and report checked Apply outcomes
+
+Session serialization does not carry the Apply timeout or rollback retries.
+Coalesce reload requests until confirmation or completion of recovery.
+Allow callers to identify a checked Apply and query its outcome without
+confirming it. Only the latest checked transaction is retained in memory;
+loss of that record yields no data. Unidentified clients keep the existing
+Apply and confirm contract.
+
+--- a/include/rpcd/uci.h
++++ b/include/rpcd/uci.h
+@@ -40,5 +40,6 @@
+ int rpc_uci_api_init(struct ubus_context *ctx);
+ 
+ void rpc_uci_purge_savedirs(void);
++bool rpc_uci_defer_reload(void);
+ 
+ #endif
+--- a/main.c
++++ b/main.c
+@@ -40,6 +40,9 @@
+ static void
+ handle_signal(struct uloop_signal *signal)
+ {
++	if (signal->signo == SIGHUP && rpc_uci_defer_reload())
++		return;
++
+ 	freeze_sessions = true;
+ 	respawn = (signal->signo == SIGHUP);
+ 	uloop_end();
+--- a/uci.c
++++ b/uci.c
+@@ -20,6 +20,7 @@
+ #include <glob.h>
+ #include <ctype.h>
+ #include <errno.h>
++#include <signal.h>
+ #include <sys/stat.h>
+ 
+ #include <libubox/blobmsg.h>
+@@ -34,6 +35,15 @@
+ static struct uloop_timeout apply_timer;
+ static struct ubus_context *apply_ctx;
+ static bool rolling_back;
++static bool reload_pending;
++
++/* Preserve the outcome of the last identified checked Apply. The active
++ * session and its edit restrictions still end in rpc_uci_finish_apply(). */
++static struct {
++	char id[RPC_SID_LEN + 1];
++	char sid[RPC_SID_LEN + 1];
++	bool confirmed;
++} last_apply;
+ 
+ char apply_sid[RPC_SID_LEN + 1];
+ 
+@@ -164,6 +174,7 @@
+ enum {
+ 	RPC_T_ROLLBACK,
+ 	RPC_T_TIMEOUT,
++	RPC_T_ID,
+ 	RPC_T_SESSION,
+ 	__RPC_T_MAX,
+ };
+@@ -171,16 +182,19 @@
+ static const struct blobmsg_policy rpc_uci_apply_policy[__RPC_T_MAX] = {
+ 	[RPC_T_ROLLBACK] = { .name = "rollback", .type = BLOBMSG_TYPE_BOOL },
+ 	[RPC_T_TIMEOUT]  = { .name = "timeout", .type = BLOBMSG_TYPE_INT32 },
++	[RPC_T_ID]       = { .name = "apply_id", .type = BLOBMSG_TYPE_STRING },
+ 	[RPC_T_SESSION]  = { .name = "ubus_rpc_session",
+ 	                                        .type = BLOBMSG_TYPE_STRING },
+ };
+ 
+ enum {
+ 	RPC_B_SESSION,
++	RPC_B_ID,
+ 	__RPC_B_MAX,
+ };
+ 
+ static const struct blobmsg_policy rpc_uci_rollback_policy[__RPC_B_MAX] = {
++	[RPC_B_ID]       = { .name = "apply_id", .type = BLOBMSG_TYPE_STRING },
+ 	[RPC_B_SESSION]  = { .name = "ubus_rpc_session",
+ 	                                        .type = BLOBMSG_TYPE_STRING },
+ };
+@@ -1920,15 +1934,32 @@
+ 	return 0;
+ }
+ 
++bool
++rpc_uci_defer_reload(void)
++{
++	if (!apply_sid[0])
++		return false;
++
++	/* Only sessions survive exec. Keep the timer and any recovery retry
++	 * in this process and coalesce reloads until the transaction ends. */
++	reload_pending = true;
++	return true;
++}
++
+ static void
+ rpc_uci_finish_apply(void)
+ {
++	last_apply.confirmed = !rolling_back;
+ 	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
+ 	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
+ 	uloop_timeout_cancel(&apply_timer);
+ 	memset(apply_sid, 0, sizeof(apply_sid));
+ 	apply_ctx = NULL;
+ 	rolling_back = false;
++	if (reload_pending) {
++		reload_pending = false;
++		raise(SIGHUP);
++	}
+ }
+ 
+ static int
+@@ -2029,6 +2060,10 @@
+ 
+ 	sid = blobmsg_data(tb[RPC_T_SESSION]);
+ 
++	if (tb[RPC_T_ID] && (!rollback ||
++	    strlen(blobmsg_get_string(tb[RPC_T_ID])) != RPC_SID_LEN))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
+ 	if (tb[RPC_T_TIMEOUT])
+ 		timeout = blobmsg_get_u32(tb[RPC_T_TIMEOUT]);
+ 
+@@ -2057,6 +2092,11 @@
+ 	/* Copy SID early because rpc_uci_apply_config() will clobber buf. */
+ 	if (rollback) {
+ 		strncpy(apply_sid, sid, RPC_SID_LEN);
++		memset(&last_apply, 0, sizeof(last_apply));
++		if (tb[RPC_T_ID]) {
++			memcpy(last_apply.sid, apply_sid, sizeof(apply_sid));
++			memcpy(last_apply.id, blobmsg_get_string(tb[RPC_T_ID]), RPC_SID_LEN);
++		}
+ 		apply_ctx = ctx;
+ 		apply_timer.cb = rpc_uci_apply_timeout;
+ 	}
+@@ -2092,6 +2132,35 @@
+ }
+ 
+ static int
++rpc_uci_apply_status(struct ubus_context *ctx, struct ubus_object *obj,
++                     struct ubus_request_data *req, const char *method,
++                     struct blob_attr *msg)
++{
++	struct blob_attr *tb[__RPC_B_MAX];
++	const char *status;
++
++	blobmsg_parse(rpc_uci_rollback_policy, __RPC_B_MAX, tb,
++	              blob_data(msg), blob_len(msg));
++
++	if (!tb[RPC_B_SESSION] || !tb[RPC_B_ID])
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	if (!last_apply.id[0] ||
++	    strcmp(last_apply.sid, blobmsg_get_string(tb[RPC_B_SESSION])) ||
++	    strcmp(last_apply.id, blobmsg_get_string(tb[RPC_B_ID])))
++		return UBUS_STATUS_NO_DATA;
++
++	if (apply_sid[0])
++		status = rolling_back ? "rolling_back" : "pending";
++	else
++		status = last_apply.confirmed ? "confirmed" : "rolled_back";
++
++	blob_buf_init(&buf, 0);
++	blobmsg_add_string(&buf, "status", status);
++	return ubus_send_reply(ctx, req, buf.head);
++}
++
++static int
+ rpc_uci_confirm(struct ubus_context *ctx, struct ubus_object *obj,
+                 struct ubus_request_data *req, const char *method,
+                 struct blob_attr *msg)
+@@ -2110,7 +2179,8 @@
+ 	if (!apply_sid[0])
+ 		return UBUS_STATUS_NO_DATA;
+ 
+-	if (rolling_back || strcmp(apply_sid, sid))
++	if (rolling_back || strcmp(apply_sid, sid) ||
++	    strcmp(last_apply.id, tb[RPC_B_ID] ? blobmsg_get_string(tb[RPC_B_ID]) : ""))
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 	rpc_uci_finish_apply();
+@@ -2204,6 +2274,7 @@
+ 		UBUS_METHOD("commit",   rpc_uci_commit,   rpc_uci_config_policy),
+ 		UBUS_METHOD("wireless_enroll", rpc_uci_wireless_enroll, rpc_wps_policy),
+ 		UBUS_METHOD("apply",    rpc_uci_apply,    rpc_uci_apply_policy),
++		UBUS_METHOD("apply_status", rpc_uci_apply_status, rpc_uci_rollback_policy),
+ 		UBUS_METHOD("confirm",  rpc_uci_confirm,  rpc_uci_rollback_policy),
+ 		UBUS_METHOD("rollback", rpc_uci_rollback, rpc_uci_rollback_policy),
+ 		UBUS_METHOD_NOARG("reload_config", rpc_uci_reload),
