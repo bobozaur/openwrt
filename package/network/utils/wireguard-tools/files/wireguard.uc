@@ -234,7 +234,7 @@ function proto_setup(proto) {
 			link_data.ip6prefix = prefix_list;
 	}
 
-	let dependencies = [];
+	let dependencies = {};
 	if (config.nohostroute != '1') {
 		let endpoints_proc = fs.popen(sprintf('%s show %s endpoints', WG, iface));
 		if (endpoints_proc) {
@@ -254,10 +254,12 @@ function proto_setup(proto) {
 				if (length(parts) < 2)
 					continue;
 
-				let endpoint = parts[1];
-				let addr_match = match(endpoint, regexp('\\[?([0-9.:a-f]+)\\]?:([0-9]+)'));
-				if (addr_match && length(addr_match) > 1 && index(dependencies, addr_match[1]) < 0)
-					push(dependencies, addr_match[1]);
+				// wg emits address:port or [address]:port. A scoped
+				// IPv6 endpoint already specifies its outgoing device;
+				// netifd host routes cannot represent its zone.
+				let addr = match(parts[1], /^(\[([0-9a-fA-F.:]+)\]|[0-9.]+):[0-9]+$/);
+				if (addr)
+					dependencies[addr[2] || addr[1]] = true;
 			}
 		} else {
 			proto.error([ 'ENDPOINTS_FAILED' ]);

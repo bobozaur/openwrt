@@ -1,0 +1,272 @@
+--- a/proto-ext.c
++++ b/proto-ext.c
+@@ -55,7 +55,7 @@
+ static void
+ proto_ext_update_host_dep(struct proto_ext_dep *dep)
+ {
+-	struct interface *iface = NULL;
++	struct interface *iface = dep->proto->proto.iface;
+ 
+ 	if (dep->dep.iface)
+ 		goto out;
+@@ -67,8 +67,10 @@
+ 			goto out;
+ 	}
+ 
++	/* During renew the tunnel's own routes can still cover its endpoint. */
+ 	if (!dep->any)
+-		iface = interface_ip_add_target_route(&dep->host, dep->v6, iface, false);
++		iface = interface_ip_add_target_route(&dep->host, dep->v6, iface,
++						      !dep->interface[0]);
+ 
+ 	if (!iface)
+ 		goto out;
+@@ -691,6 +693,9 @@
+ 	if (state->sm == S_TEARDOWN || state->sm == S_SETUP_ABORT)
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
++	if (!strcmp(ifname, state->proto.iface->name))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
+ 	dep = calloc(1, sizeof(*dep) + strlen(ifname) + 1);
+ 	if (!dep)
+ 		return UBUS_STATUS_UNKNOWN_ERROR;
+--- a/interface-ip.c
++++ b/interface-ip.c
+@@ -131,19 +131,14 @@
+ }
+ 
+ static bool
+-match_if_addr(union if_addr *a1, union if_addr *a2, int mask)
++match_if_addr(const union if_addr *a1, const union if_addr *a2, unsigned int mask)
+ {
+-	union if_addr *p1, *p2;
++	const uint8_t *p1 = (const uint8_t *)a1, *p2 = (const uint8_t *)a2;
++	unsigned int bytes = mask / 8, bits = mask % 8;
+ 
+-	p1 = alloca(sizeof(*a1));
+-	p2 = alloca(sizeof(*a2));
+-
+-	memcpy(p1, a1, sizeof(*a1));
+-	clear_if_addr(p1, mask);
+-	memcpy(p2, a2, sizeof(*a2));
+-	clear_if_addr(p2, mask);
+-
+-	return !memcmp(p1, p2, sizeof(*p1));
++	if (mask > sizeof(*a1) * 8 || memcmp(p1, p2, bytes))
++		return false;
++	return !bits || !((p1[bytes] ^ p2[bytes]) >> (8 - bits));
+ }
+ 
+ static int set_ip_source_policy(bool add, bool v6, unsigned int priority,
+@@ -262,7 +257,7 @@
+ 	struct device_addr *addr;
+ 
+ 	vlist_for_each_element(&ip->addr, addr, node) {
+-		if (!addr->enabled)
++		if (!addr->enabled || addr->failed)
+ 			continue;
+ 
+ 		if (v6 != ((addr->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
+@@ -294,21 +289,19 @@
+ 	struct device_route *route;
+ 
+ 	vlist_for_each_element(&ip->route, route, node) {
+-		if (!route->enabled)
++		/* route_cmp() orders prefixes longest first. The effective
++		 * metric includes any value inherited from the interface. */
++		if (*res && route->mask < (*res)->mask)
++			break;
++		if (*res && route->mask == (*res)->mask && route->metric >= (*res)->metric)
+ 			continue;
+-
+-		if (v6 != ((route->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
++		if (!route->enabled || route->failed || (route->flags & DEVROUTE_TABLE))
+ 			continue;
+ 
+-		if (!match_if_addr(&route->addr, a, route->mask))
+-			continue;
+-
+-		if (route->flags & DEVROUTE_TABLE)
++		if (v6 != ((route->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
+ 			continue;
+ 
+-		if (!*res || route->mask > (*res)->mask ||
+-	            ((route->mask == (*res)->mask) && (route->flags & DEVROUTE_METRIC)
+-		     && (route->metric < (*res)->metric)))
++		if (match_if_addr(&route->addr, a, route->mask))
+ 			*res = route;
+ 	}
+ }
+@@ -328,11 +321,58 @@
+ 	__find_ip_route_target(&iface->config_ip, a, v6, route);
+ }
+ 
++/* One selected path per destination on this interface. Changes to path
++ * attributes must replace that entry even when the metric changes. */
++static int
++host_route_cmp(const void *k1, const void *k2, void *ptr)
++{
++	const struct device_route *a = k1, *b = k2;
++
++	if (a->mask != b->mask)
++		return a->mask - b->mask;
++	return memcmp(&a->addr, &b->addr, sizeof(a->addr));
++}
++
++static bool
++interface_set_host_route(struct interface *iface, const union if_addr *addr,
++			 const struct device_route *path)
++{
++	bool v6 = (path->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
++	struct device_route *route, key = {
++		.mask = v6 ? 128 : 32,
++		.flags = path->flags & (DEVADDR_FAMILY | DEVROUTE_ONLINK |
++				       DEVROUTE_MTU | DEVROUTE_METRIC),
++		.nexthop = path->nexthop,
++		.mtu = path->mtu,
++		.metric = path->metric,
++		.table = path->table,
++		.valid_until = path->valid_until,
++		.iface = iface,
++	};
++
++	memcpy(&key.addr, addr, v6 ? sizeof(addr->in6) : sizeof(addr->in));
++	route = vlist_find(&iface->host_routes, &key, route, node);
++	if (route && route->enabled && !route->failed &&
++	    route->flags == key.flags && route->metric == key.metric &&
++	    route->mtu == key.mtu && route->table == key.table &&
++	    !memcmp(&route->nexthop, &key.nexthop, sizeof(key.nexthop))) {
++		route->valid_until = key.valid_until;
++		return true;
++	}
++
++	route = malloc(sizeof(*route));
++	if (!route)
++		return false;
++	*route = key;
++	vlist_add(&iface->host_routes, &route->node, route);
++	return route->enabled && !route->failed;
++}
++
+ struct interface *
+ interface_ip_add_target_route(union if_addr *addr, bool v6, struct interface *iface,
+ 			      bool exclude)
+ {
+-	struct device_route *route, *r_next = NULL;
++	struct device_route *r_next = NULL;
+ 	bool defaultroute_target = false;
+ 	union if_addr addr_zero;
+ 	int addrsize = v6 ? sizeof(addr->in6) : sizeof(addr->in);
+@@ -377,22 +417,7 @@
+ 	if (defaultroute_target)
+ 		return iface;
+ 
+-	route = calloc(1, sizeof(*route));
+-	if (!route)
+-		return NULL;
+-
+-	route->flags = v6 ? DEVADDR_INET6 : DEVADDR_INET4;
+-	route->mask = v6 ? 128 : 32;
+-	memcpy(&route->addr, addr, addrsize);
+-	memcpy(&route->nexthop, &r_next->nexthop, sizeof(route->nexthop));
+-	route->mtu = r_next->mtu;
+-	route->metric = r_next->metric;
+-	route->table = r_next->table;
+-	route->valid_until = r_next->valid_until;
+-	route->iface = iface;
+-	vlist_add(&iface->host_routes, &route->node, route);
+-
+-	return iface;
++	return interface_set_host_route(iface, addr, r_next) ? iface : NULL;
+ }
+ 
+ static void
+@@ -987,6 +1012,8 @@
+ 
+ 	if (node_old && node_new)
+ 		keep = !memcmp(&route_old->nexthop, &route_new->nexthop, sizeof(route_old->nexthop)) &&
++			(route_old->flags == route_new->flags) && (route_old->metric == route_new->metric) &&
++			(route_old->table == route_new->table) &&
+ 			(route_old->mtu == route_new->mtu) && (route_old->type == route_new->type) &&
+ 			(route_old->proto == route_new->proto) && !route_old->failed &&
+ 			(route_old->enabled == enable_route(ip, route_new));
+@@ -1937,8 +1964,7 @@
+ 	if (enabled) {
+ 		interface_set_route_info(ip->iface, route);
+ 
+-		if (system_add_route(dev, route))
+-			route->failed = true;
++		route->failed = system_add_route(dev, route) != 0;
+ 	} else
+ 		system_del_route(dev, route);
+ }
+@@ -2115,45 +2141,17 @@
+ static void
+ interface_host_routes_refresh(struct interface *iface)
+ {
+-	struct device_route *route, *tmp, *r_next, *r_new;
++	struct device_route *route, *tmp, *r_next;
+ 
+ 	vlist_for_each_element_safe(&iface->host_routes, route, node, tmp) {
+ 		bool v6 = (route->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
+ 
+ 		r_next = NULL;
+ 		interface_ip_find_route_target(iface, &route->addr, v6, &r_next);
+-		if (!r_next) {
++		if (!r_next)
+ 			vlist_delete(&iface->host_routes, &route->node);
+-			continue;
+-		}
+-
+-		if (!memcmp(&route->nexthop, &r_next->nexthop, sizeof(route->nexthop)) &&
+-		    route->mtu == r_next->mtu && route->metric == r_next->metric &&
+-		    route->table == r_next->table) {
+-			route->valid_until = r_next->valid_until;
+-			continue;
+-		}
+-
+-		r_new = calloc(1, sizeof(*r_new));
+-		if (!r_new)
+-			continue;
+-
+-		r_new->flags = route->flags;
+-		r_new->mask = route->mask;
+-		memcpy(&r_new->addr, &route->addr, sizeof(r_new->addr));
+-		memcpy(&r_new->nexthop, &r_next->nexthop, sizeof(r_new->nexthop));
+-		r_new->mtu = r_next->mtu;
+-		r_new->metric = r_next->metric;
+-		r_new->table = r_next->table;
+-		r_new->valid_until = r_next->valid_until;
+-		r_new->iface = iface;
+-
+-		/* metric/table are part of the vlist key; a changed key means
+-		 * the old node is not replaced by the add below */
+-		if (route_cmp(r_new, route, NULL))
+-			vlist_delete(&iface->host_routes, &route->node);
+-
+-		vlist_add(&iface->host_routes, &r_new->node, r_new);
++		else
++			interface_set_host_route(iface, &route->addr, r_next);
+ 	}
+ }
+ 
+@@ -2167,8 +2165,7 @@
+ 	vlist_flush(&ip->prefix);
+ 	vlist_flush(&ip->neighbor);
+ 
+-	if (ip == &ip->iface->proto_ip)
+-		interface_host_routes_refresh(ip->iface);
++	interface_host_routes_refresh(ip->iface);
+ 
+ 	interface_write_resolv_conf(ip->iface->jail);
+ }
+@@ -2204,7 +2201,7 @@
+ {
+ 	__interface_ip_init(&iface->proto_ip, iface);
+ 	__interface_ip_init(&iface->config_ip, iface);
+-	vlist_init(&iface->host_routes, route_cmp, interface_update_host_route);
++	vlist_init(&iface->host_routes, host_route_cmp, interface_update_host_route);
+ }
+ 
+ static void
