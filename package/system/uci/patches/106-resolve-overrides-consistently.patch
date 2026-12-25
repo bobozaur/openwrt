@@ -1,0 +1,92 @@
+Subject: [PATCH] uci: distinguish missing overrides from failed lookups
+
+Only a missing override permits falling back to the primary file. Use
+one resolver for named locks and loads. If the selection changed under
+a named lock, report contention before trying to read another inode.
+Release a configured secondary directory when its context is destroyed.
+
+--- a/file.c
++++ b/file.c
+@@ -735,18 +735,34 @@
+ 	return filename;
+ }
+ 
+-int uci_trylock(struct uci_context *ctx, const char *name)
++static char *uci_resolve_config(struct uci_context *ctx, const char *name, bool *conf2)
+ {
++	char *path = uci_config_path(ctx, name, true);
+ 	struct stat st;
++
++	if (path) {
++		if (!stat(path, &st)) {
++			*conf2 = true;
++			return path;
++		}
++		if (errno != ENOENT) {
++			free(path);
++			UCI_THROW(ctx, UCI_ERR_IO);
++		}
++		free(path);
++	}
++	*conf2 = false;
++	return uci_config_path(ctx, name, false);
++}
++
++int uci_trylock(struct uci_context *ctx, const char *name)
++{
++	bool conf2;
+ 	char *path;
+ 
+ 	UCI_HANDLE_ERR(ctx);
+ 	UCI_ASSERT(ctx, name && ctx->backend == &uci_file_backend);
+-	path = uci_config_path(ctx, name, true);
+-	if (!path || stat(path, &st)) {
+-		free(path);
+-		path = uci_config_path(ctx, name, false);
+-	}
++	path = uci_resolve_config(ctx, name, &conf2);
+ 	uci_lock_path(ctx, path, false);
+ 	return 0;
+ }
+@@ -960,10 +976,10 @@
+ 					 const char *volatile name)
+ {
+ 	struct uci_package *volatile package = NULL;
++	const char *locked;
+ 	char *filename;
+ 	bool confdir;
+ 	FILE *volatile file = NULL;
+-	struct stat st;
+ 	bool conf2;
+ 
+ 	switch (name[0]) {
+@@ -981,12 +997,13 @@
+ 		break;
+ 	default:
+ 		/* config in /etc/config */
+-		conf2 = true;
+-		filename = uci_config_path(ctx, name, conf2);
+-		if (!filename || stat(filename, &st) != 0) {
+-			conf2 = false;
++		filename = uci_resolve_config(ctx, name, &conf2);
++		/* Do not wait on a different file if an override appeared or
++		 * disappeared between uci_trylock() and uci_load(). */
++		locked = ctx->lock_depth ? strrchr(ctx->lock_path, '/') : NULL;
++		if (locked && !strcmp(locked + 1, name) && strcmp(ctx->lock_path, filename)) {
+ 			free(filename);
+-			filename = uci_config_path(ctx, name, conf2);
++			UCI_THROW(ctx, UCI_ERR_BUSY);
+ 		}
+ 		confdir = true;
+ 		break;
+--- a/libuci.c
++++ b/libuci.c
+@@ -79,6 +79,8 @@
+ 
+ 	if (ctx->confdir != uci_confdir)
+ 		free(ctx->confdir);
++	if (ctx->conf2dir != uci_conf2dir)
++		free(ctx->conf2dir);
+ 	if (ctx->savedir != uci_savedir)
+ 		free(ctx->savedir);
+ 

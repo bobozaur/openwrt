@@ -1,0 +1,56 @@
+Subject: [PATCH] uci: lock the primary configuration during rollback
+
+An override may appear between Apply and rollback. Checked Apply only
+snapshots primary packages. Use a separate primary-only cursor to lock
+the file we will replace and keep the normal session cursor unchanged.
+
+--- a/uci.c
++++ b/uci.c
+@@ -2100,6 +2100,7 @@
+ static int
+ rpc_uci_do_rollback(struct ubus_context *ctx)
+ {
++	struct uci_context *primary = NULL;
+ 	glob_t gl = {};
+ 	char path[PATH_MAX], dest[PATH_MAX];
+ 	const char *dirname;
+@@ -2115,6 +2116,15 @@
+ 		goto done;
+ 	}
+ 
++	/* Checked Apply only snapshots the primary directory. An override
++	 * appearing since then must never redirect its rollback lock. */
++	primary = uci_alloc_context();
++	if (!primary || uci_set_confdir(primary, cursor->confdir) ||
++	    uci_set_conf2dir(primary, NULL)) {
++		rc = UBUS_STATUS_UNKNOWN_ERROR;
++		goto done;
++	}
++
+ 	for (i = 0; i < gl.gl_pathc; i++) {
+ 		const char *delta = gl.gl_pathv[i];
+ 		const char *config = strrchr(delta, '/') + 1;
+@@ -2122,12 +2132,12 @@
+ 
+ 		snprintf(path, sizeof(path), RPC_SNAPSHOT_FILES "%s", config);
+ 		if (!stat(path, &st)) {
+-			if (uci_trylock(cursor, config)) {
++			if (uci_trylock(primary, config)) {
+ 				rc = UBUS_STATUS_UNKNOWN_ERROR;
+ 				continue;
+ 			}
+ 			err = rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
+-			uci_unlock(cursor);
++			uci_unlock(primary);
+ 			if (err || unlink(path)) {
+ 				rc = UBUS_STATUS_UNKNOWN_ERROR;
+ 				continue;
+@@ -2151,6 +2161,8 @@
+ 	}
+ 
+ done:
++	if (primary)
++		uci_free_context(primary);
+ 	globfree(&gl);
+ 	if (rc) {
+ 		uloop_timeout_set(&apply_timer, 5000);
