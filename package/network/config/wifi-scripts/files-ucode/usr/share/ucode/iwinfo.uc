@@ -96,6 +96,14 @@ const iftypes = [
 
 export let ifaces = {};
 
+function get_stations(dev) {
+	nl80211.error();
+	let stations = nl80211.request(nl80211.const.NL80211_CMD_GET_STATION, nl80211.const.NLM_F_DUMP, { dev });
+
+	// A successful empty dump and a failed request can both return null.
+	return nl80211.error() ? null : (stations ?? []);
+}
+
 export function update() {
 	phys = nl80211.request(nl80211.const.NL80211_CMD_GET_WIPHY, nl80211.const.NLM_F_DUMP, { split_wiphy_dump: true });
 	interfaces = nl80211.request(nl80211.const.NL80211_CMD_GET_INTERFACE, nl80211.const.NLM_F_DUMP);
@@ -110,7 +118,7 @@ export function update() {
 		iface.noise = get_noise(iface);
 		iface.country = get_country(iface);
 		iface.max_power = get_max_power(iface);
-		iface.assoclist = nl80211.request(nl80211.const.NL80211_CMD_GET_STATION, nl80211.const.NLM_F_DUMP, { dev: v.ifname }) ?? [];
+		iface.assoclist = get_stations(v.ifname);
 		iface.hardware = get_hardware_id(iface);
 
 		iface.bss_info = ubus.call('hostapd', 'bss_info', { iface: v.ifname });
@@ -357,6 +365,9 @@ export function assoclist(dev) {
 		return {};
 
 	let stations = ifaces[dev].assoclist;
+	if (stations == null)
+		return null;
+
 	let ret = {};
 	
 	for (let station in stations) {

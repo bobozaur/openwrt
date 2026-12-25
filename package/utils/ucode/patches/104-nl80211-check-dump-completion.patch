@@ -1,0 +1,93 @@
+Subject: [PATCH] nl80211: distinguish a failed dump from an empty reply
+
+Check send and receive errors, the interrupted flag on multipart replies
+and the final status in NLMSG_DONE. Discard partial results through the
+existing interrupted-reply path. Keep event socket overrun handling.
+
+--- a/lib/nl80211.c
++++ b/lib/nl80211.c
+@@ -2158,6 +2158,7 @@
+ 	uc_value_t *res;
+ 	bool merge_phy_info;
+ 	bool single_phy_info;
++	bool interrupted;
+ 	const uc_nl_nested_spec_t *spec;
+ } request_state_t;
+ 
+@@ -2210,8 +2211,18 @@
+ cb_done(struct nl_msg *msg, void *arg)
+ {
+ 	request_state_t *s = arg;
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
++	int status = 0;
+ 
+-	s->state = STATE_REPLIED;
++	/* NLMSG_DONE can carry the dump error even without NLMSG_ERROR.
++	 * Never return an interrupted station dump as an empty list. */
++	if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(status)))
++		memcpy(&status, nlmsg_data(hdr), sizeof(status));
++
++	if (status || s->interrupted || (hdr->nlmsg_flags & NLM_F_DUMP_INTR))
++		s->state = STATE_ERROR;
++	else
++		s->state = STATE_REPLIED;
+ 
+ 	return NL_STOP;
+ }
+@@ -2286,6 +2297,9 @@
+ 	int64_t i;
+ 	bool rv;
+ 
++	if (hdr->nlmsg_flags & NLM_F_DUMP_INTR)
++		s->interrupted = true;
++
+ 	o = ucv_object_new(s->vm);
+ 
+ 	rv = uc_nl_convert_attrs(msg,
+@@ -2335,6 +2349,7 @@
+ 	}
+ 	else {
+ 		ucv_put(o);
++		s->interrupted = true;
+ 	}
+ 
+ 	s->state = STATE_CONTINUE;
+@@ -3056,8 +3071,6 @@
+ 		err_return(NLE_NOMEM, NULL);
+ 	}
+ 
+-	ret = 1;
+-
+ 	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_reply, &st);
+ 	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_done, &st);
+ 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_done_ack, &st);
+@@ -3068,10 +3081,12 @@
+ 		nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, &seq);
+ 	}
+ 
+-	nl_send_auto_complete(sock, msg);
++	ret = nl_send_auto_complete(sock, msg);
+ 	seq = nlmsg_hdr(msg)->nlmsg_seq;
+ 
+ 	while (ret > 0 && st.state < STATE_REPLIED) {
++		int err;
++
+ 		/* the kernel queues a reply before send() returns, and the
+ 		 * next part of a dump while recvmsg() empties the queue */
+ 		if (evsock && !uc_nl_evsock_readable()) {
+@@ -3085,10 +3100,14 @@
+ 			err_return(NLE_AGAIN, "Reply missing on the event socket");
+ 		}
+ 
+-		if (uc_nl_recv_overrun(nl_recvmsgs(sock, cb)) && evsock) {
++		err = nl_recvmsgs(sock, cb);
++		if (evsock && uc_nl_recv_overrun(err)) {
+ 			uc_nl_evsock_overrun();
+ 			overrun = true;
+ 		}
++		else if (err < 0 && err != -NLE_INTR && ret > 0) {
++			ret = err;
++		}
+ 	}
+ 
+ 	nlmsg_free(msg);

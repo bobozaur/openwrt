@@ -1,0 +1,107 @@
+Subject: [PATCH] nl80211: report failed station dumps to iwinfo callers
+
+Honor errors in the dump terminator and stop waiting on a failed
+receive. Do not describe an unsuccessful station query as zero peers.
+
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -188,8 +188,14 @@
+ 
+ static int nl80211_msg_finish(struct nl_msg *msg, void *arg)
+ {
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+ 	int *ret = arg;
++
+ 	*ret = 0;
++	if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(*ret)))
++		memcpy(ret, nlmsg_data(hdr), sizeof(*ret));
++	if (*ret > 0 || (hdr->nlmsg_flags & NLM_F_DUMP_INTR))
++		*ret = -EINTR;
+ 	return NL_SKIP;
+ }
+ 
+@@ -532,8 +538,12 @@
+ 	nl_cb_set(cv->cb, NL_CB_FINISH, NL_CB_CUSTOM, nl80211_msg_finish, &err);
+ 	nl_cb_set(cv->cb, NL_CB_ACK,    NL_CB_CUSTOM, nl80211_msg_ack,    &err);
+ 
+-	while (err > 0)
+-		nl_recvmsgs(nls->nl_sock, cv->cb);
++	while (err > 0) {
++		int ret = nl_recvmsgs(nls->nl_sock, cv->cb);
++
++		if (ret < 0 && ret != -NLE_INTR && err > 0)
++			err = ret;
++	}
+ 
+ out:
+ 	nl80211_free(cv);
+@@ -2590,34 +2600,50 @@
+ {
+ 	DIR *d;
+ 	int i, noise = 0;
++	bool found = false;
+ 	struct dirent *de;
+ 	struct nl80211_array_buf arr = { .buf = buf, .count = 0 };
+ 	struct iwinfo_assoclist_entry *e;
+ 
+-	if ((d = opendir("/sys/class/net")) != NULL)
+-	{
+-		while ((de = readdir(d)) != NULL)
+-		{
+-			if (!strncmp(de->d_name, ifname, strlen(ifname)) &&
+-			    (!de->d_name[strlen(ifname)] ||
+-			     !strncmp(&de->d_name[strlen(ifname)], ".sta", 4)))
+-			{
+-				nl80211_request(de->d_name, NL80211_CMD_GET_STATION,
+-				                NLM_F_DUMP, nl80211_get_assoclist_cb, &arr);
+-			}
+-		}
++	size_t n = strlen(ifname);
+ 
+-		closedir(d);
++	*len = 0;
++	d = opendir("/sys/class/net");
++	if (!d)
++		return -1;
+ 
+-		if (!nl80211_get_noise(ifname, &noise))
+-			for (i = 0, e = arr.buf; i < arr.count; i++, e++)
+-				e->noise = noise;
++	for (;;) {
++		errno = 0;
++		de = readdir(d);
++		if (!de) {
++			if (errno)
++				found = false;
++			break;
++		}
++		if (strncmp(de->d_name, ifname, n))
++			continue;
++		if (!de->d_name[n])
++			found = true;
++		else if (strncmp(de->d_name + n, ".sta", 4))
++			continue;
+ 
+-		*len = (arr.count * sizeof(struct iwinfo_assoclist_entry));
+-		return 0;
++		if (nl80211_request(de->d_name, NL80211_CMD_GET_STATION,
++		                    NLM_F_DUMP, nl80211_get_assoclist_cb, &arr)) {
++			closedir(d);
++			return -1;
++		}
+ 	}
++	closedir(d);
+ 
+-	return -1;
++	if (!found)
++		return -1;
++
++	if (!nl80211_get_noise(ifname, &noise))
++		for (i = 0, e = arr.buf; i < arr.count; i++, e++)
++			e->noise = noise;
++
++	*len = arr.count * sizeof(struct iwinfo_assoclist_entry);
++	return 0;
+ }
+ 
+ static int nl80211_get_txpwrlist_cb(struct nl_msg *msg, void *arg)
