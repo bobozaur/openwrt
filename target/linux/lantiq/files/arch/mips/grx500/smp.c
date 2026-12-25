@@ -5,6 +5,7 @@
  */
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/math.h>
 #include <linux/sched/task_stack.h>
 #include <linux/smp.h>
 #include <asm/cacheflush.h>
@@ -121,7 +122,7 @@ static void grx500_init_secondary(void)
 
 static void grx500_smp_finish(void)
 {
-	write_c0_compare(read_c0_count() + (8 * mips_hpt_frequency / HZ));
+	write_c0_compare(read_c0_count() + mult_frac(mips_hpt_frequency, 8, HZ));
 	local_irq_enable();
 }
 
