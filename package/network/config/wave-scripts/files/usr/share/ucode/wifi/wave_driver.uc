@@ -190,11 +190,11 @@ function setup(data) {
 			return fail('WAVE_DUPLICATE_MASTER_MAC');
 		if (primary && mode == 'ap') {
 			let link = { dev: radio.master, change: 1, flags: 0 };
-			if (rtnl.request(rtnl.const.RTM_SETLINK, 0, link) == false)
+			if (!rtnl.request(rtnl.const.RTM_SETLINK, 0, link))
 				return fail('WAVE_MASTER_DOWN_FAILED');
-			if (rtnl.request(rtnl.const.RTM_SETLINK, 0, {
+			if (!rtnl.request(rtnl.const.RTM_SETLINK, 0, {
 				dev: radio.master, ifname: v.config.ifname, address: v.config.macaddr
-			}) == false)
+			}))
 				return fail('WAVE_MASTER_CONFIG_FAILED');
 			master_mac = lc(v.config.macaddr);
 		}

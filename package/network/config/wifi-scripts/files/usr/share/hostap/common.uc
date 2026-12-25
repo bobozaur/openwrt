@@ -49,7 +49,7 @@ function __phy_is_fullmac(phyidx)
 {
 	let data = nl80211.request(nl80211.const.NL80211_CMD_GET_WIPHY, 0, { wiphy: phyidx });
 
-	return !data.software_iftypes.monitor;
+	return !!data && !data.software_iftypes?.monitor;
 }
 
 function phy_is_fullmac(phy)
@@ -125,9 +125,13 @@ function wdev_create(phy, name, data)
 
 	let reused;
 	let reuse_ifname = find_reusable_wdev(phyidx);
+	let error = nl80211.error();
+	if (error)
+		return error;
+
 	if (reuse_ifname &&
 	    (reuse_ifname == name ||
-	     rtnl.request(rtnl.const.RTM_SETLINK, 0, { dev: reuse_ifname, ifname: name}) != false)) {
+	     rtnl.request(rtnl.const.RTM_SETLINK, 0, { dev: reuse_ifname, ifname: name }))) {
 		req.dev = req.ifname;
 		delete req.ifname;
 		nl80211.request(nl80211.const.NL80211_CMD_SET_INTERFACE, 0, req);
@@ -139,7 +143,7 @@ function wdev_create(phy, name, data)
 			req);
 	}
 
-	let error = nl80211.error();
+	error = nl80211.error();
 	if (error)
 		return error;
 
