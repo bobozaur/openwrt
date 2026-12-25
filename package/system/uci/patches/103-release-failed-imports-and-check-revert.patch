@@ -1,0 +1,356 @@
+Subject: [PATCH] uci: release failed imports and preserve edits on revert failure
+
+Keep the load cleanup trap until the last delta read. A failed read must
+drop the registered package and the duplicate of the transaction lock.
+
+Use the checked save path for partial revert. Discard a whole delta
+without parsing each record and propagate failures through the CLI.
+
+--- a/file.c
++++ b/file.c
+@@ -959,7 +959,7 @@
+ static struct uci_package *uci_file_load(struct uci_context *ctx,
+ 					 const char *volatile name)
+ {
+-	struct uci_package *package = NULL;
++	struct uci_package *volatile package = NULL;
+ 	char *filename;
+ 	bool confdir;
+ 	FILE *volatile file = NULL;
+@@ -995,8 +995,7 @@
+ 	UCI_TRAP_SAVE(ctx, done);
+ 	file = uci_open_stream(ctx, filename, NULL, SEEK_SET, false, false);
+ 	ctx->err = 0;
+-	UCI_INTERNAL(uci_import, ctx, file, name, &package, true);
+-	UCI_TRAP_RESTORE(ctx);
++	UCI_INTERNAL(uci_import, ctx, file, name, (struct uci_package **)&package, true);
+ 
+ 	if (package) {
+ 		package->uses_conf2 = conf2;
+@@ -1004,11 +1003,17 @@
+ 		package->has_delta = confdir;
+ 		uci_load_delta(ctx, package, false);
+ 	}
++	UCI_TRAP_RESTORE(ctx);
+ 
+ done:
+ 	uci_close_stream(file);
+ 	if (ctx->err) {
+-		free(filename);
++		/* A failed delta read follows a successful, registered import.
++		 * Release both it and the duplicate of any retained package lock. */
++		if (package)
++			uci_free_package((struct uci_package **)&package);
++		else
++			free(filename);
+ 		UCI_THROW(ctx, ctx->err);
+ 	}
+ 	return package;
+--- a/delta.c
++++ b/delta.c
+@@ -67,27 +67,26 @@
+ 	uci_free_element(&h->e);
+ }
+ 
+-static void uci_delta_save(struct uci_context *ctx, FILE *f,
+-			const char *name, const struct uci_delta *h)
++static void uci_delta_save(FILE *f, int cmd, const char *name,
++			   const char *section, const char *option, const char *value)
+ {
+-	const struct uci_element *e = &h->e;
+ 	char prefix[2] = {0, 0};
+ 
+-	if (h->cmd <= __UCI_CMD_LAST)
+-		prefix[0] = uci_command_char[h->cmd];
++	if (cmd <= __UCI_CMD_LAST)
++		prefix[0] = uci_command_char[cmd];
+ 
+-	fprintf(f, "%s%s.%s", prefix, name, h->section);
+-	if (e->name)
+-		fprintf(f, ".%s", e->name);
++	fprintf(f, "%s%s.%s", prefix, name, section);
++	if (option)
++		fprintf(f, ".%s", option);
+ 
+-	if (h->cmd == UCI_CMD_REMOVE && !h->value)
++	if (cmd == UCI_CMD_REMOVE && !value)
+ 		fprintf(f, "\n");
+ 	else {
+ 		int i;
+ 
+ 		fprintf(f, "='");
+-		for (i = 0; h->value[i]; i++) {
+-			unsigned char c = h->value[i];
++		for (i = 0; value[i]; i++) {
++			unsigned char c = value[i];
+ 			if (c != '\'')
+ 				fputc(c, f);
+ 			else
+@@ -378,118 +377,68 @@
+ 		UCI_THROW(ctx, ctx->err);
+ }
+ 
+-static void uci_filter_delta(struct uci_context *ctx, const char *name, const char *section, const char *option)
++static void uci_write_delta(struct uci_context *ctx, struct uci_package *p,
++			    const struct uci_ptr *filter);
++
++static void uci_filter_delta(struct uci_context *ctx, FILE *source, FILE *output,
++			     const struct uci_ptr *filter)
+ {
+-	struct uci_parse_context *pctx;
+-	struct uci_element *e, *tmp;
+-	struct uci_list list;
+-	char *filename = NULL;
+ 	struct uci_ptr ptr;
+-	FILE *f = NULL;
++	int cmd;
+ 
+-	uci_list_init(&list);
++	uci_cleanup(ctx);
+ 	uci_alloc_parse_context(ctx);
+-	pctx = ctx->pctx;
+-
+-	if ((asprintf(&filename, "%s/%s", ctx->savedir, name) < 0) || !filename)
+-		UCI_THROW(ctx, UCI_ERR_MEM);
+-
+-	UCI_TRAP_SAVE(ctx, done);
+-	f = uci_open_stream(ctx, filename, NULL, SEEK_SET, true, false);
+-	pctx->file = f;
+-	while (!feof(f)) {
+-		enum uci_command c;
+-		bool match;
+-
+-		pctx->pos = 0;
++	ctx->pctx->file = source;
++	while (!feof(source)) {
++		ctx->pctx->pos = 0;
+ 		uci_getln(ctx, 0);
+-		if (!pctx->buf[0])
++		if (!ctx->pctx->buf[0])
+ 			continue;
+ 
+-		c = uci_parse_delta_tuple(ctx, &ptr);
+-		match = true;
+-		if (section) {
+-			if (!ptr.section || (strcmp(section, ptr.section) != 0))
+-				match = false;
+-		}
+-		if (match && option) {
+-			if (!ptr.option || (strcmp(option, ptr.option) != 0))
+-				match = false;
+-		}
+-
+-		if (!match && ptr.section) {
+-			uci_add_delta(ctx, &list, c,
+-				ptr.section, ptr.option, ptr.value);
+-		}
+-	}
+-
+-	/* rebuild the delta file */
+-	rewind(f);
+-	if (ftruncate(fileno(f), 0) < 0)
+-		UCI_THROW(ctx, UCI_ERR_IO);
+-	uci_foreach_element_safe(&list, tmp, e) {
+-		struct uci_delta *h = uci_to_delta(e);
+-		uci_delta_save(ctx, f, name, h);
+-		uci_free_delta(h);
+-	}
+-	UCI_TRAP_RESTORE(ctx);
+-
+-done:
+-	free(filename);
+-	uci_close_stream(pctx->file);
+-	uci_foreach_element_safe(&list, tmp, e) {
+-		uci_free_delta(uci_to_delta(e));
++		cmd = uci_parse_delta_tuple(ctx, &ptr);
++		if (strcmp(ptr.package, filter->p->e.name))
++			UCI_THROW(ctx, UCI_ERR_INVAL);
++		if (!strcmp(filter->section, ptr.section) &&
++		    (!filter->option || (ptr.option && !strcmp(filter->option, ptr.option))))
++			continue;
++		uci_delta_save(output, cmd, ptr.package, ptr.section, ptr.option, ptr.value);
+ 	}
+-	uci_cleanup(ctx);
+ }
+ 
+ int uci_revert(struct uci_context *ctx, struct uci_ptr *ptr)
+ {
+ 	char *volatile package = NULL;
+-	char *volatile section = NULL;
+-	char *volatile option = NULL;
+ 
+ 	UCI_HANDLE_ERR(ctx);
+ 	uci_expand_ptr(ctx, ptr, false);
+ 	UCI_ASSERT(ctx, ptr->p->has_delta);
+ 	UCI_INTERNAL(uci_lock, ctx, ptr->p);
+ 
+-	/*
+-	 * - flush unwritten changes
+-	 * - save the package name
+-	 * - unload the package
+-	 * - filter the delta
+-	 * - reload the package
+-	 */
+ 	UCI_TRAP_SAVE(ctx, error);
+-	UCI_INTERNAL(uci_save, ctx, ptr->p);
+-
+-	/* NB: need to clone package, section and option names,
+-	 * as they may get freed on uci_free_package() */
+ 	package = uci_strdup(ctx, ptr->p->e.name);
+-	if (ptr->section)
+-		section = uci_strdup(ctx, ptr->section);
+-	if (ptr->option)
+-		option = uci_strdup(ctx, ptr->option);
++	if (ptr->section) {
++		UCI_INTERNAL(uci_save, ctx, ptr->p);
++		uci_write_delta(ctx, ptr->p, ptr);
++	} else {
++		/* A whole-package discard must work even for malformed edits. */
++		uci_flush_delta(ctx, ptr->p);
++	}
+ 
+ 	uci_free_package(&ptr->p);
+-	uci_filter_delta(ctx, package, section, option);
+-
+ 	UCI_INTERNAL(uci_load, ctx, package, &ptr->p);
+ 	UCI_TRAP_RESTORE(ctx);
+ 	ctx->err = 0;
+ 
+ error:
+ 	free(package);
+-	free(section);
+-	free(option);
+ 	uci_unlock(ctx);
+ 	if (ctx->err)
+ 		UCI_THROW(ctx, ctx->err);
+ 	return 0;
+ }
+ 
+-int uci_save(struct uci_context *ctx, struct uci_package *p)
++static void uci_write_delta(struct uci_context *ctx, struct uci_package *p,
++			    const struct uci_ptr *filter)
+ {
+ 	FILE *volatile source = NULL, *volatile output = NULL;
+ 	char *volatile filename = NULL, *volatile temporary = NULL;
+@@ -501,15 +450,6 @@
+ 	size_t len;
+ 	int ret;
+ 
+-	UCI_HANDLE_ERR(ctx);
+-	UCI_ASSERT(ctx, p != NULL);
+-
+-	/* Configurations outside the normal directories have no saved deltas. */
+-	if (!p->has_delta)
+-		return uci_commit(ctx, &p, false);
+-	if (uci_list_empty(&p->delta))
+-		return 0;
+-
+ 	UCI_INTERNAL(uci_lock, ctx, p);
+ 	UCI_TRAP_SAVE(ctx, done);
+ 	mode_t mode = UCI_FILEMODE; /* Normal-flow state, outside longjmp cleanup. */
+@@ -533,6 +473,8 @@
+ 		source = uci_open_stream(ctx, filename, NULL, SEEK_SET, false, false);
+ 	} else if (errno != ENOENT) {
+ 		UCI_THROW(ctx, UCI_ERR_IO);
++	} else if (filter) {
++		goto finished;
+ 	} else if (p->path && !stat(p->path, &statbuf)) {
+ 		mode = statbuf.st_mode;
+ 	}
+@@ -544,17 +486,20 @@
+ 	if (!output)
+ 		UCI_THROW(ctx, UCI_ERR_IO);
+ 	fd = -1;
+-	/* Copy existing delta bytes verbatim, including records this process did
+-	 * not create. Failed writes leave that file and p->delta untouched. */
+-	if (source) {
++	/* Partial revert uses the same atomic replacement as append. */
++	if (filter) {
++		uci_filter_delta(ctx, source, output, filter);
++	} else if (source) {
+ 		while ((len = fread(buffer, 1, sizeof(buffer), source)) != 0)
+ 			if (fwrite(buffer, 1, len, output) != len)
+ 				UCI_THROW(ctx, UCI_ERR_IO);
+ 		if (ferror(source))
+ 			UCI_THROW(ctx, UCI_ERR_IO);
+ 	}
+-	uci_foreach_element(&p->delta, e)
+-		uci_delta_save(ctx, output, p->e.name, uci_to_delta(e));
++	uci_foreach_element(&p->delta, e) {
++		struct uci_delta *h = uci_to_delta(e);
++		uci_delta_save(output, h->cmd, p->e.name, h->section, e->name, h->value);
++	}
+ 	if (ferror(output) || fflush(output) || fchmod(fileno(output), mode) ||
+ 	    fsync(fileno(output)))
+ 		UCI_THROW(ctx, UCI_ERR_IO);
+@@ -569,9 +514,12 @@
+ 		uci_free_delta(uci_to_delta(e));
+ 	if (fsync(dir_fd))
+ 		UCI_THROW(ctx, UCI_ERR_IO);
++finished:
+ 	UCI_TRAP_RESTORE(ctx);
+ 
+ done:
++	if (filter)
++		uci_cleanup(ctx);
+ 	if (fd >= 0)
+ 		close(fd);
+ 	if (dir_fd >= 0)
+@@ -585,6 +533,16 @@
+ 	uci_unlock(ctx);
+ 	if (ctx->err)
+ 		UCI_THROW(ctx, published ? UCI_ERR_PUBLISHED : ctx->err);
++}
+ 
++int uci_save(struct uci_context *ctx, struct uci_package *p)
++{
++	UCI_HANDLE_ERR(ctx);
++	UCI_ASSERT(ctx, p != NULL);
++
++	if (!p->has_delta)
++		return uci_commit(ctx, &p, false);
++	if (!uci_list_empty(&p->delta))
++		uci_write_delta(ctx, p, NULL);
+ 	return 0;
+ }
+--- a/cli.c
++++ b/cli.c
+@@ -527,12 +527,8 @@
+ 		break;
+ 	}
+ 
+-	/* no save necessary for get */
+-	if ((cmd == CMD_GET) || (cmd == CMD_REVERT))
+-		return 0;
+-
+-	/* save changes, but don't commit them yet */
+-	if (ret == UCI_OK)
++	/* Revert already updates the saved file. Preserve errors from it. */
++	if (ret == UCI_OK && cmd != CMD_GET && cmd != CMD_REVERT)
+ 		ret = uci_save(ctx, ptr.p);
+ 
+ 	if (ret != UCI_OK) {
+--- a/tests/shunit2/tests.d/070_revert
++++ b/tests/shunit2/tests.d/070_revert
+@@ -27,6 +27,21 @@
+ 	assertSameFile "${REF_DIR}/revert_option_multiline.result" "$CHANGES_DIR/revert"
+ }
+ 
++test_revert_malformed_delta()
++{
++	revert_test_prepare
++	echo 'not a change' >> "$CHANGES_DIR/revert"
++	cp "$CHANGES_DIR/revert" "$TMP_DIR/original"
++
++	${UCI_Q} revert revert.SEC0.option0
++	assertFalse "partial revert must preserve unreadable edits" $?
++	assertSameFile "$TMP_DIR/original" "$CHANGES_DIR/revert"
++
++	${UCI} revert revert
++	assertTrue "whole-package revert failed" $?
++	assertFalse "whole-package revert left pending edits" "[ -s '$CHANGES_DIR/revert' ]"
++}
++
+ test_revert_option_long()
+ {
+ 	local val="$(head -c 8192 < /dev/zero | tr '\0' 'a')"

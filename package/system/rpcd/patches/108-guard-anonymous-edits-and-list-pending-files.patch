@@ -1,0 +1,343 @@
+Subject: [PATCH] uci: bind session edits to the anonymous sections they loaded
+
+An anonymous name may resolve to another section after deletion or reorder.
+Record the initial package revision for session edits to such packages.
+Reject a stale edit under the same lock as publication. Keep the revision
+through rollback, which restores the original file and pending edits.
+
+Enumerate the session's delta directory for changes. This avoids parsing
+unmodified configs and prevents a malformed delta or read failure from
+silently dropping out of a whole-session revert.
+
+--- a/uci.c
++++ b/uci.c
+@@ -25,6 +25,7 @@
+ 
+ #include <libubox/blobmsg.h>
+ #include <libubox/blobmsg_json.h>
++#include <libubox/md5.h>
+ 
+ #include <rpcd/uci.h>
+ #include <rpcd/exec.h>
+@@ -286,6 +287,90 @@
+ 	return status;
+ }
+ 
++static int
++rpc_uci_finish_edit(struct uci_package *p, int status)
++{
++	uci_unlock(cursor);
++	return rpc_uci_finish(p, status);
++}
++
++static int
++rpc_uci_pending(const char *config)
++{
++	char path[PATH_MAX];
++	struct stat st;
++
++	if (snprintf(path, sizeof(path), "%s/%s", cursor->savedir, config) >= sizeof(path))
++		return -1;
++	if (stat(path, &st))
++		return errno == ENOENT ? 0 : -1;
++	return S_ISREG(st.st_mode) ? st.st_size > 0 : -1;
++}
++
++/* Anonymous section names depend on their position. After removal or
++ * reordering, a syntactically valid edit can target a different section.
++ * Bind the first session edit to the package contents under the same lock
++ * as load/save. A rollback restores those bytes, including across rename.
++ * The checksum is a change detector, not an authentication mechanism. */
++static int
++rpc_uci_revision(struct uci_package *p, bool editing)
++{
++	uint8_t current[16], saved[16];
++	struct uci_element *e;
++	char path[PATH_MAX];
++	int pending, err;
++	FILE *fp;
++
++	if (!strcmp(cursor->savedir, "/tmp/.uci"))
++		return 0;
++	pending = rpc_uci_pending(p->e.name);
++	if (pending < 0 ||
++	    snprintf(path, sizeof(path), "%s/.base-%s", cursor->savedir, p->e.name) >= sizeof(path))
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	if (pending) {
++		fp = fopen(path, "rb");
++		if (!fp)
++			return errno == ENOENT ? 0 : UBUS_STATUS_UNKNOWN_ERROR;
++		err = fread(saved, 1, sizeof(saved), fp) != sizeof(saved);
++		fclose(fp);
++		if (err || md5sum(p->path, current) < 0)
++			return UBUS_STATUS_UNKNOWN_ERROR;
++		return memcmp(current, saved, sizeof(saved)) ? UBUS_STATUS_INVALID_ARGUMENT : 0;
++	}
++	if (!editing)
++		return 0;
++	if (unlink(path) && errno != ENOENT)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	uci_foreach_element(&p->sections, e) {
++		if (!uci_to_section(e)->anonymous)
++			continue;
++		if ((mkdir(cursor->savedir, 0700) && errno != EEXIST) ||
++		    md5sum(p->path, current) < 0)
++			return UBUS_STATUS_UNKNOWN_ERROR;
++		fp = fopen(path, "wb");
++		if (!fp)
++			return UBUS_STATUS_UNKNOWN_ERROR;
++		err = fwrite(current, 1, sizeof(current), fp) != sizeof(current);
++		if (fclose(fp) || err)
++			return UBUS_STATUS_UNKNOWN_ERROR;
++		break;
++	}
++	return 0;
++}
++
++static int
++rpc_uci_load_edit(const char *config, struct uci_package **p)
++{
++	int err;
++
++	if (uci_trylock(cursor, config))
++		return rpc_uci_status();
++	if (uci_load(cursor, config, p))
++		return rpc_uci_finish_edit(NULL, rpc_uci_status());
++	err = rpc_uci_revision(*p, true);
++	return err ? rpc_uci_finish_edit(*p, err) : 0;
++}
++
+ /*
+  * Clear all save directories from the uci cursor and append the given path
+  * as new save directory.
+@@ -751,8 +836,9 @@
+ 
+ 	ptr.package = blobmsg_data(tb[RPC_A_CONFIG]);
+ 
+-	if (uci_load(cursor, ptr.package, &p))
+-		return rpc_uci_status();
++	err = rpc_uci_load_edit(ptr.package, &p);
++	if (err)
++		return err;
+ 
+ 	/* add named section */
+ 	if (tb[RPC_A_NAME])
+@@ -840,7 +926,7 @@
+ 	}
+ 
+ out:
+-	return rpc_uci_finish(p, err);
++	return rpc_uci_finish_edit(p, err);
+ }
+ 
+ /*
+@@ -939,8 +1025,9 @@
+ 
+ 	ptr.package = blobmsg_data(tb[RPC_S_CONFIG]);
+ 
+-	if (uci_load(cursor, ptr.package, &p))
+-		return rpc_uci_status();
++	err = rpc_uci_load_edit(ptr.package, &p);
++	if (err)
++		return err;
+ 
+ 	if (tb[RPC_S_SECTION])
+ 	{
+@@ -980,7 +1067,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	return rpc_uci_finish(p, err);
++	return rpc_uci_finish_edit(p, err);
+ }
+ 
+ /*
+@@ -1074,8 +1161,9 @@
+ 
+ 	ptr.package = blobmsg_data(tb[RPC_D_CONFIG]);
+ 
+-	if (uci_load(cursor, ptr.package, &p))
+-		return rpc_uci_status();
++	err = rpc_uci_load_edit(ptr.package, &p);
++	if (err)
++		return err;
+ 
+ 	if (tb[RPC_D_SECTION])
+ 	{
+@@ -1110,7 +1198,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	return rpc_uci_finish(p, err);
++	return rpc_uci_finish_edit(p, err);
+ }
+ 
+ static int
+@@ -1121,6 +1209,7 @@
+ 	struct blob_attr *tb[__RPC_R_MAX];
+ 	struct uci_package *p = NULL;
+ 	struct uci_ptr ptr = { 0 };
++	int err;
+ 
+ 	blobmsg_parse(rpc_uci_rename_policy, __RPC_R_MAX, tb,
+ 	              blob_data(msg), blob_len(msg));
+@@ -1141,8 +1230,9 @@
+ 	if (tb[RPC_R_OPTION])
+ 		ptr.option = blobmsg_data(tb[RPC_R_OPTION]);
+ 
+-	if (uci_load(cursor, ptr.package, &p))
+-		return rpc_uci_status();
++	err = rpc_uci_load_edit(ptr.package, &p);
++	if (err)
++		return err;
+ 
+ 	if (uci_lookup_ptr(cursor, &ptr, NULL, true))
+ 		goto out;
+@@ -1159,7 +1249,7 @@
+ 	uci_save(cursor, p);
+ 
+ out:
+-	return rpc_uci_finish(p, 0);
++	return rpc_uci_finish_edit(p, 0);
+ }
+ 
+ static int
+@@ -1184,8 +1274,9 @@
+ 
+ 	ptr.package = blobmsg_data(tb[RPC_O_CONFIG]);
+ 
+-	if (uci_load(cursor, ptr.package, &p))
+-		return rpc_uci_status();
++	err = rpc_uci_load_edit(ptr.package, &p);
++	if (err)
++		return err;
+ 
+ 	blobmsg_for_each_attr(cur, tb[RPC_O_SECTIONS], rem)
+ 	{
+@@ -1214,7 +1305,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	return rpc_uci_finish(p, err);
++	return rpc_uci_finish_edit(p, err);
+ }
+ 
+ static void
+@@ -1261,9 +1352,10 @@
+ 	struct blob_attr *tb[__RPC_C_MAX];
+ 	struct uci_package *p = NULL;
+ 	struct uci_element *e;
+-	char **configs;
++	struct dirent *entry;
++	DIR *dir;
+ 	void *c, *d;
+-	int i;
++	int pending;
+ 
+ 	blobmsg_parse(rpc_uci_config_policy, __RPC_C_MAX, tb,
+ 	              blob_data(msg), blob_len(msg));
+@@ -1293,43 +1385,61 @@
+ 
+ 	rpc_uci_set_savedir(tb[RPC_C_SESSION]);
+ 
+-	if (uci_list_configs(cursor, &configs))
+-		return rpc_uci_status();
++	/* Enumerate the same pending files as Apply. A removed config must
++	 * not disappear from Revert, and unrelated configs need no I/O. */
++	dir = opendir(cursor->savedir);
++	if (!dir && errno != ENOENT)
++		return UBUS_STATUS_UNKNOWN_ERROR;
+ 
+ 	blob_buf_init(&buf, 0);
+ 
+ 	c = blobmsg_open_table(&buf, "changes");
+ 
+-	for (i = 0; configs[i]; i++)
+-	{
++	while (dir) {
++		errno = 0;
++		entry = readdir(dir);
++		if (!entry) {
++			if (errno)
++				goto failed;
++			break;
++		}
++		if (*entry->d_name == '.')
++			continue;
+ 		if (tb[RPC_C_SESSION] &&
+ 		    !rpc_session_access(blobmsg_data(tb[RPC_C_SESSION]), "uci",
+-		                        configs[i], "read"))
++		                        entry->d_name, "read"))
+ 			continue;
+ 
+-		if (uci_load(cursor, configs[i], &p))
++		/* A malformed delta may contain no displayable records, but it
++		 * still has to participate in Revert. Never silently omit I/O errors. */
++		pending = rpc_uci_pending(entry->d_name);
++		if (!pending)
+ 			continue;
++		if (pending < 0 || uci_load(cursor, entry->d_name, &p))
++			goto failed;
+ 
+-		if (!uci_list_empty(&p->saved_delta))
+-		{
+-			d = blobmsg_open_array(&buf, configs[i]);
++		d = blobmsg_open_array(&buf, entry->d_name);
+ 
+-			uci_foreach_element(&p->saved_delta, e)
+-				rpc_uci_dump_change(uci_to_delta(e));
++		uci_foreach_element(&p->saved_delta, e)
++			rpc_uci_dump_change(uci_to_delta(e));
+ 
+-			blobmsg_close_array(&buf, d);
+-		}
++		blobmsg_close_array(&buf, d);
+ 
+ 		uci_unload(cursor, p);
+ 	}
+ 
+-	free(configs);
++	if (dir)
++		closedir(dir);
+ 
+ 	blobmsg_close_table(&buf, c);
+ 
+ 	ubus_send_reply(ctx, req, buf.head);
+ 
+ 	return 0;
++
++failed:
++	closedir(dir);
++	return UBUS_STATUS_UNKNOWN_ERROR;
+ }
+ 
+ static void
+@@ -1708,13 +1818,17 @@
+ 	int err = UCI_ERR_IO, status = UBUS_STATUS_UNKNOWN_ERROR;
+ 	char path[PATH_MAX];
+ 
+-	if (savedir && uci_trylock(cursor, config))
++	if (uci_trylock(cursor, config))
+ 		return rpc_uci_status();
+ 
+ 	if (uci_load(cursor, config, &p)) {
+ 		status = rpc_uci_status();
+ 		goto out;
+ 	}
++	status = rpc_uci_revision(p, false);
++	if (status)
++		goto out;
++	status = UBUS_STATUS_UNKNOWN_ERROR;
+ 
+ 	/* Snapshot the exact revision about to be committed. A temporary
+ 	 * conf2dir override cannot be rolled back through /etc/config. */
+@@ -1742,8 +1856,7 @@
+ out:
+ 	if (p)
+ 		uci_unload(cursor, p);
+-	if (savedir)
+-		uci_unlock(cursor);
++	uci_unlock(cursor);
+ 
+ 	/* A post-rename sync failure is visible even though it must be reported. */
+ 	if (!err || err == UCI_ERR_PUBLISHED)
