@@ -3,13 +3,21 @@ Subject: [PATCH] rpcd: preserve UCI write errors and protect pending Apply
 Read status before unloading the package. Notify services of a visible
 rename even on a subsequent sync error. Hold the package lock across a
 rollback snapshot and its commit, and publish copies by rename. Reject
-overlapping Apply requests, unwind partial checked applies, and keep a
-failed config restore available for retry. Unchecked Apply remains a
-sequence of individual commits.
+overlapping Apply requests and late confirmation during rollback. Restore
+each original package once, retaining its delta independently for retry.
+Unchecked Apply remains a sequence of individual commits.
 
 --- a/uci.c
 +++ b/uci.c
-@@ -260,6 +260,17 @@
+@@ -33,6 +33,7 @@
+ static struct uci_context *cursor;
+ static struct uloop_timeout apply_timer;
+ static struct ubus_context *apply_ctx;
++static bool rolling_back;
+ 
+ char apply_sid[RPC_SID_LEN + 1];
+ 
+@@ -260,6 +261,17 @@
  	}
  }
  
@@ -27,7 +35,17 @@ sequence of individual commits.
  /*
   * Clear all save directories from the uci cursor and append the given path
   * as new save directory.
-@@ -803,19 +814,15 @@
+@@ -342,6 +354,9 @@
+ static bool
+ rpc_uci_write_access(struct blob_attr *sid, struct blob_attr *config)
+ {
++	/* Rollback owns this session's saved deltas until Apply is settled. */
++	if (sid && apply_sid[0] && !strcmp(apply_sid, blobmsg_get_string(sid)))
++		return false;
+ 	rpc_uci_set_savedir(sid);
+ 
+ 	if (!sid)
+@@ -803,19 +818,15 @@
  		}
  	}
  
@@ -49,7 +67,7 @@ sequence of individual commits.
  }
  
  /*
-@@ -955,9 +962,7 @@
+@@ -955,9 +966,7 @@
  	if (!err)
  		uci_save(cursor, p);
  
@@ -60,7 +78,7 @@ sequence of individual commits.
  }
  
  /*
-@@ -1087,9 +1092,7 @@
+@@ -1087,9 +1096,7 @@
  	if (!err)
  		uci_save(cursor, p);
  
@@ -71,7 +89,7 @@ sequence of individual commits.
  }
  
  static int
-@@ -1138,9 +1141,7 @@
+@@ -1138,9 +1145,7 @@
  	uci_save(cursor, p);
  
  out:
@@ -82,7 +100,7 @@ sequence of individual commits.
  }
  
  static int
-@@ -1195,9 +1196,7 @@
+@@ -1195,9 +1200,7 @@
  	if (!err)
  		uci_save(cursor, p);
  
@@ -93,7 +111,7 @@ sequence of individual commits.
  }
  
  static void
-@@ -1682,11 +1681,53 @@
+@@ -1682,11 +1685,58 @@
  	return rv;
  }
  
@@ -104,6 +122,7 @@ sequence of individual commits.
 +{
 +	struct uci_package *p = NULL;
 +	int err = UCI_ERR_IO, status = UBUS_STATUS_UNKNOWN_ERROR;
++	char path[PATH_MAX];
 +
 +	if (savedir && uci_trylock(cursor, config))
 +		return rpc_uci_status();
@@ -115,19 +134,23 @@ sequence of individual commits.
 +
 +	/* Snapshot the exact revision about to be committed. A temporary
 +	 * conf2dir override cannot be rolled back through /etc/config. */
-+	if (savedir && (p->uses_conf2 ||
-+	    rpc_uci_copy_file(savedir, RPC_SNAPSHOT_DELTA, config) ||
-+	    rpc_uci_copy_file(RPC_UCI_DIR, RPC_SNAPSHOT_FILES, config)))
-+		goto out;
++	if (savedir) {
++		if (p->uses_conf2 ||
++		    rpc_uci_copy_file(savedir, RPC_SNAPSHOT_DELTA, config))
++			goto out;
++		if (rpc_uci_copy_file(RPC_UCI_DIR, RPC_SNAPSHOT_FILES, config))
++			goto discard_delta;
++	}
 +
 +	err = uci_commit(cursor, &p, false);
 +	status = rpc_uci_status();
-+	if (savedir && err && err != UCI_ERR_PUBLISHED) {
-+		char path[PATH_MAX];
-+
-+		snprintf(path, sizeof(path), RPC_SNAPSHOT_FILES "%s", config);
-+		unlink(path);
-+	}
++	if (!savedir || !err || err == UCI_ERR_PUBLISHED)
++		goto out;
++	snprintf(path, sizeof(path), RPC_SNAPSHOT_FILES "%s", config);
++	unlink(path);
++discard_delta:
++	snprintf(path, sizeof(path), RPC_SNAPSHOT_DELTA "%s", config);
++	unlink(path);
 +out:
 +	if (p)
 +		uci_unload(cursor, p);
@@ -148,7 +171,7 @@ sequence of individual commits.
  	struct uci_ptr ptr = { 0 };
  
  	if (apply_sid[0])
-@@ -1704,21 +1745,11 @@
+@@ -1704,21 +1754,11 @@
  	ptr.package = blobmsg_data(tb[RPC_C_CONFIG]);
  
  	if (commit)
@@ -175,7 +198,7 @@ sequence of individual commits.
  	}
  
  	return rpc_uci_status();
-@@ -1803,40 +1834,54 @@
+@@ -1803,40 +1843,57 @@
  }
  
  static int
@@ -197,6 +220,7 @@ sequence of individual commits.
  {
 -	char tmp[256];
 +	char tmp[PATH_MAX], path[PATH_MAX], dest[PATH_MAX];
++	char *slash;
 +	struct stat st, dst;
  	FILE *in, *out;
 +	size_t len;
@@ -232,7 +256,9 @@ sequence of individual commits.
 +		strcpy(dest, path);
 +	} else if (!realpath(path, dest))
 +		goto done;
-+	if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", dest) >= sizeof(tmp))
++	slash = strrchr(dest, '/');
++	if (!slash || snprintf(tmp, sizeof(tmp), "%.*s/.rpcd-XXXXXX",
++			       (int)(slash - dest), dest) >= sizeof(tmp))
 +		goto done;
 +	fd = mkstemp(tmp);
 +	if (fd < 0)
@@ -259,7 +285,7 @@ sequence of individual commits.
  }
  
  static int
-@@ -1845,9 +1890,6 @@
+@@ -1845,9 +1902,6 @@
  	struct stat s;
  	int i, c = 0;
  
@@ -269,81 +295,136 @@ sequence of individual commits.
  	for (i = 0; i < gl->gl_pathc; i++) {
  		char *config = basename(gl->gl_pathv[i]);
  
-@@ -1866,10 +1908,10 @@
- 	return 0;
+@@ -1867,66 +1921,84 @@
  }
  
--static void
-+static int
- rpc_uci_do_rollback(struct ubus_context *ctx, glob_t *gl)
+ static void
+-rpc_uci_do_rollback(struct ubus_context *ctx, glob_t *gl)
++rpc_uci_finish_apply(void)
  {
 -	int i, deny;
-+	int i, deny, err, rc = 0;
- 	char tmp[PATH_MAX];
- 	const char *dirname;
+-	char tmp[PATH_MAX];
+-	const char *dirname;
+-
+-	/* Test apply permission to see if the initiator session still exists.
+-	 * If it does, restore the delta files as well, else just restore the
+-	 * main configuration files. */
+-	deny = apply_sid[0]
+-		? rpc_uci_apply_access(apply_sid, gl) : UBUS_STATUS_NOT_FOUND;
++	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
++	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
++	uloop_timeout_cancel(&apply_timer);
++	memset(apply_sid, 0, sizeof(apply_sid));
++	apply_ctx = NULL;
++	rolling_back = false;
++}
  
-@@ -1888,22 +1930,33 @@
- 		mkdir(tmp, 0700);
+-	dirname = deny ? NULL : rpc_session_dirname(apply_sid);
++static int
++rpc_uci_do_rollback(struct ubus_context *ctx)
++{
++	glob_t gl = {};
++	char path[PATH_MAX], dest[PATH_MAX];
++	const char *dirname;
++	int i, err, rc = 0;
+ 
+-	if (!dirname)
+-		deny = UBUS_STATUS_NOT_FOUND;
+-	else {
+-		snprintf(tmp, sizeof(tmp), RPC_UCI_SAVEDIR_PREFIX "%s/", dirname);
+-		mkdir(tmp, 0700);
++	/* Each delta is pending until both the original file (possibly
++	 * empty) and the initiator's edits have been restored. Do not copy
++	 * a live config a second time when only its delta needs a retry. */
++	rolling_back = true;
++	err = glob(RPC_SNAPSHOT_DELTA "*", GLOB_ERR, NULL, &gl);
++	if (err && err != GLOB_NOMATCH) {
++		rc = UBUS_STATUS_UNKNOWN_ERROR;
++		goto done;
  	}
  
 -	/* avoid merging unrelated uci changes when restoring old configs */
 -	rpc_uci_replace_savedir("/dev/null");
 -
- 	for (i = 0; i < gl->gl_pathc; i++) {
- 		char *config = basename(gl->gl_pathv[i]);
- 
- 		if (*config == '.')
+-	for (i = 0; i < gl->gl_pathc; i++) {
+-		char *config = basename(gl->gl_pathv[i]);
+-
+-		if (*config == '.')
++	for (i = 0; i < gl.gl_pathc; i++) {
++		const char *delta = gl.gl_pathv[i];
++		const char *config = strrchr(delta, '/') + 1;
++		struct stat st;
++
++		snprintf(path, sizeof(path), RPC_SNAPSHOT_FILES "%s", config);
++		if (!stat(path, &st)) {
++			if (uci_trylock(cursor, config)) {
++				rc = UBUS_STATUS_UNKNOWN_ERROR;
++				continue;
++			}
++			err = rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
++			uci_unlock(cursor);
++			if (err || unlink(path)) {
++				rc = UBUS_STATUS_UNKNOWN_ERROR;
++				continue;
++			}
++			rpc_uci_trigger_event(ctx, config);
++		} else if (errno != ENOENT) {
++			rc = UBUS_STATUS_UNKNOWN_ERROR;
  			continue;
++		}
  
 -		rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
 -		rpc_uci_apply_config(ctx, config);
-+		if (uci_trylock(cursor, config)) {
-+			rc = UBUS_STATUS_UNKNOWN_ERROR;
-+			continue;
-+		}
- 
+-
 -		if (deny)
-+		err = rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
-+		uci_unlock(cursor);
-+		if (err) {
-+			rc = UBUS_STATUS_UNKNOWN_ERROR;
++		dirname = rpc_session_dirname(apply_sid);
++		if (!dirname || !rpc_session_access(apply_sid, "uci", config, "write"))
  			continue;
-+		}
-+		if (!deny && rpc_uci_copy_file(RPC_SNAPSHOT_DELTA, tmp, config))
-+			rc = UBUS_STATUS_UNKNOWN_ERROR;
-+		unlink(gl->gl_pathv[i]);
-+		rpc_uci_trigger_event(ctx, config);
-+	}
- 
+-
 -		rpc_uci_copy_file(RPC_SNAPSHOT_DELTA, tmp, config);
-+	if (rc) {
-+		/* Only unrecovered configs remain for a manual or timed retry. */
-+		uloop_timeout_set(&apply_timer, 5000);
-+		return rc;
++		/* Both directories are in rpcd's runtime directory. Rename
++		 * also works when there is no space to copy the delta. */
++		snprintf(path, sizeof(path), RPC_UCI_SAVEDIR_PREFIX "%s", dirname);
++		if ((mkdir(path, 0700) && errno != EEXIST) ||
++		    snprintf(dest, sizeof(dest), "%s/%s", path, config) >= sizeof(dest) ||
++		    rename(delta, dest))
++			rc = UBUS_STATUS_UNKNOWN_ERROR;
  	}
  
- 	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
-@@ -1912,6 +1965,7 @@
- 	uloop_timeout_cancel(&apply_timer);
- 	memset(apply_sid, 0, sizeof(apply_sid));
- 	apply_ctx = NULL;
+-	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
+-	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
++done:
++	globfree(&gl);
++	if (rc) {
++		uloop_timeout_set(&apply_timer, 5000);
++		return rc;
++	}
+ 
+-	uloop_timeout_cancel(&apply_timer);
+-	memset(apply_sid, 0, sizeof(apply_sid));
+-	apply_ctx = NULL;
++	rpc_uci_finish_apply();
 +	return 0;
  }
  
  static void
-@@ -1921,8 +1975,10 @@
- 	char tmp[PATH_MAX];
- 
- 	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
+ rpc_uci_apply_timeout(struct uloop_timeout *t)
+ {
+-	glob_t gl;
+-	char tmp[PATH_MAX];
+-
+-	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
 -	if (glob(tmp, GLOB_PERIOD, NULL, &gl) < 0)
-+	if (glob(tmp, GLOB_PERIOD, NULL, &gl)) {
-+		uloop_timeout_set(&apply_timer, 5000);
- 		return;
-+	}
+-		return;
+-
+-	rpc_uci_do_rollback(apply_ctx, &gl);
+-
+-	globfree(&gl);
++	rpc_uci_do_rollback(apply_ctx);
+ }
  
- 	rpc_uci_do_rollback(apply_ctx, &gl);
- 
-@@ -1949,7 +2005,7 @@
+ static int
+@@ -1949,7 +2021,7 @@
  	if (tb[RPC_T_ROLLBACK])
  		rollback = blobmsg_get_bool(tb[RPC_T_ROLLBACK]);
  
@@ -352,7 +433,7 @@ sequence of individual commits.
  		return UBUS_STATUS_PERMISSION_DENIED;
  
  	if (!tb[RPC_T_SESSION])
-@@ -1963,64 +2019,60 @@
+@@ -1963,64 +2035,60 @@
  	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
  	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
  
@@ -462,29 +543,48 @@ sequence of individual commits.
  }
  
  static int
-@@ -2064,6 +2116,7 @@
- 	char tmp[PATH_MAX];
- 	glob_t gl;
- 	char *sid;
-+	int ret;
+@@ -2042,16 +2110,10 @@
+ 	if (!apply_sid[0])
+ 		return UBUS_STATUS_NO_DATA;
  
- 	blobmsg_parse(rpc_uci_rollback_policy, __RPC_B_MAX, tb,
- 	              blob_data(msg), blob_len(msg));
-@@ -2080,14 +2133,14 @@
+-	if (strcmp(apply_sid, sid))
++	if (rolling_back || strcmp(apply_sid, sid))
  		return UBUS_STATUS_PERMISSION_DENIED;
  
- 	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
+-	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
+-	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
+-
+-	uloop_timeout_cancel(&apply_timer);
+-	memset(apply_sid, 0, sizeof(apply_sid));
+-	apply_ctx = NULL;
+-
++	rpc_uci_finish_apply();
+ 	return 0;
+ }
+ 
+@@ -2061,8 +2123,6 @@
+                  struct blob_attr *msg)
+ {
+ 	struct blob_attr *tb[__RPC_B_MAX];
+-	char tmp[PATH_MAX];
+-	glob_t gl;
+ 	char *sid;
+ 
+ 	blobmsg_parse(rpc_uci_rollback_policy, __RPC_B_MAX, tb,
+@@ -2079,15 +2139,7 @@
+ 	if (strcmp(apply_sid, sid))
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+-	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
 -	if (glob(tmp, GLOB_PERIOD, NULL, &gl) < 0)
-+	if (glob(tmp, GLOB_PERIOD, NULL, &gl))
- 		return UBUS_STATUS_NOT_FOUND;
- 
+-		return UBUS_STATUS_NOT_FOUND;
+-
 -	rpc_uci_do_rollback(ctx, &gl);
-+	ret = rpc_uci_do_rollback(ctx, &gl);
- 
- 	globfree(&gl);
- 
+-
+-	globfree(&gl);
+-
 -	return 0;
-+	return ret;
++	return rpc_uci_do_rollback(ctx);
  }
  
  static int

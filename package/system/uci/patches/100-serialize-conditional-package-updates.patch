@@ -43,7 +43,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
   * committing may reload the whole uci_package data,
   * the supplied pointer is updated accordingly
 + *
-+ * Saved edits are consumed only after durable configuration publication.
++ * Saved edits are consumed after rename, even if directory sync fails.
 + * UCI_ERR_PUBLISHED may report the prerequisite uci_save publication, or a
 + * configuration publication followed by synchronization/delta cleanup failure.
 + * Inspect both committed and pending state before retrying; replaying
