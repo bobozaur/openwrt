@@ -118,10 +118,12 @@ struct grx500_flow_entry {
 		u8 domain, mtu_index, protocol;
 		bool hardware_valid, resources_owned, source_nat, port_nat, nat, ipv6;
 	);
-	spinlock_t stats_lock;
-	u64 packets, bytes;
-	u64 reported_packets, reported_bytes;
+	/* WAN NAPI updates totals under f->return_sync. The reporting
+	 * cursor is serialized by f->lock.
+	 */
+	u64_stats_t packets, bytes;
 	unsigned long lastused;
+	u64 reported_packets, reported_bytes;
 };
 
 struct grx500_flow_domain {
@@ -1463,7 +1465,6 @@ static int gf_replace(struct grx500_flow *f, struct grx500_flow_binding *binding
 		return -ENOMEM;
 	entry->cookie = cls->cookie;
 	entry->binding = binding;
-	spin_lock_init(&entry->stats_lock);
 	ret = gf_parse(f, cls, entry, epoch);
 	if (ret)
 		goto free;
@@ -1645,20 +1646,26 @@ static int gf_stats(struct grx500_flow *f, struct grx500_flow_binding *binding,
 		    struct flow_cls_offload *cls)
 {
 	struct grx500_flow_entry *entry;
+	unsigned long lastused;
+	unsigned int start;
 	u64 packets, bytes;
 
+	lockdep_assert_held(&f->lock);
 	entry = rhashtable_lookup_fast(&f->cookies, &cls->cookie, grx500_flow_hash_params);
 	if (!entry || entry->binding != binding)
 		return -ENOENT;
-	spin_lock_bh(&entry->stats_lock);
-	packets = entry->packets;
-	bytes = entry->bytes;
+	do {
+		start = u64_stats_fetch_begin(&f->return_sync);
+		packets = u64_stats_read(&entry->packets);
+		bytes = u64_stats_read(&entry->bytes);
+		lastused = READ_ONCE(entry->lastused);
+	} while (u64_stats_fetch_retry(&f->return_sync, start));
+
 	flow_stats_update(&cls->stats, bytes - entry->reported_bytes,
-			  packets - entry->reported_packets, 0,
-			  READ_ONCE(entry->lastused), FLOW_ACTION_HW_STATS_DELAYED);
+			  packets - entry->reported_packets, 0, lastused,
+			  FLOW_ACTION_HW_STATS_DELAYED);
 	entry->reported_bytes = bytes;
 	entry->reported_packets = packets;
-	spin_unlock_bh(&entry->stats_lock);
 	return 0;
 }
 
@@ -1802,7 +1809,6 @@ bool grx500_flow_receive(struct grx500_flow *f, struct napi_struct *napi,
 	struct sk_buff *skb;
 	unsigned int iplen, iphlen, l4len, available, source, slot = dw1 >> 20;
 	u32 generation = (dw0 & GENMASK(12, 0)) | (((dw0 >> 17) & 0xff) << 13);
-	unsigned long flags;
 	u8 protocol;
 	bool ipv6;
 	int ret;
@@ -1920,21 +1926,17 @@ bool grx500_flow_receive(struct grx500_flow *f, struct napi_struct *napi,
 	skb->protocol = eth.h_proto;
 	skb->ip_summed = CHECKSUM_NONE;
 	ret = dev_queue_xmit(skb);
+	u64_stats_update_begin(&f->return_sync);
 	if (!net_xmit_eval(ret)) {
-		spin_lock_irqsave(&entry->stats_lock, flags);
-		entry->packets++;
-		entry->bytes += iplen;
+		u64_stats_inc(&entry->packets);
+		u64_stats_add(&entry->bytes, iplen);
 		WRITE_ONCE(entry->lastused, jiffies);
-		spin_unlock_irqrestore(&entry->stats_lock, flags);
-		u64_stats_update_begin(&f->return_sync);
 		u64_stats_inc(&f->returns);
 		u64_stats_add(&f->return_bytes, iplen);
-		u64_stats_update_end(&f->return_sync);
 	} else {
-		u64_stats_update_begin(&f->return_sync);
 		u64_stats_inc(&f->tx_rejected);
-		u64_stats_update_end(&f->return_sync);
 	}
+	u64_stats_update_end(&f->return_sync);
 	rcu_read_unlock();
 	return true;
 stale:
