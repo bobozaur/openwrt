@@ -1,0 +1,32 @@
+Subject: [PATCH] uci: check complete replay and match rollback to Apply
+
+A stale session edit must not be discarded by a checked Apply. Use the
+strict commit mode for the session delta and the existing unwind path on
+failure. Require the same operation ID for rollback as for confirmation.
+
+Upstream-Status: Pending
+---
+--- a/uci.c
++++ b/uci.c
+@@ -1726,7 +1726,11 @@
+ 			goto discard_delta;
+ 	}
+ 
++	if (savedir)
++		cursor->flags |= UCI_FLAG_STRICT_COMMIT;
+ 	err = uci_commit(cursor, &p, false);
++	if (savedir)
++		cursor->flags &= ~UCI_FLAG_STRICT_COMMIT;
+ 	status = rpc_uci_status();
+ 	if (!savedir || !err || err == UCI_ERR_PUBLISHED)
+ 		goto out;
+@@ -2206,7 +2210,8 @@
+ 
+ 	sid = blobmsg_data(tb[RPC_B_SESSION]);
+ 
+-	if (strcmp(apply_sid, sid))
++	if (strcmp(apply_sid, sid) ||
++	    strcmp(last_apply.id, tb[RPC_B_ID] ? blobmsg_get_string(tb[RPC_B_ID]) : ""))
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 	return rpc_uci_do_rollback(ctx);

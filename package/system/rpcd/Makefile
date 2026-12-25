@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rpcd
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/rpcd.git
@@ -40,7 +40,7 @@ endef
 define Package/rpcd
   $(Package/rpcd/default)
   DEPENDS+= +USE_GLIBC:libcrypt-compat +libuci +libblobmsg-json +libjson-c
-  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r3)
+  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r4)
 endef
 
 define Package/rpcd/description

@@ -1,0 +1,153 @@
+Subject: [PATCH] file: allow callers to require complete delta replay
+
+The normal read path tolerates changes referencing deleted sections. A
+checked Apply has promised to publish the entire saved change set. Let
+that caller reject a missing or partially applicable change set while the
+package is locked, before exporting or consuming anything.
+
+Upstream-Status: Pending
+---
+--- a/uci.h
++++ b/uci.h
+@@ -414,6 +414,7 @@
+ 	UCI_FLAG_PERROR =        (1 << 1), /* print parser error messages */
+ 	UCI_FLAG_EXPORT_NAME =   (1 << 2), /* when exporting, name unnamed sections */
+ 	UCI_FLAG_SAVED_DELTA = (1 << 3), /* store the saved delta in memory as well */
++	UCI_FLAG_STRICT_COMMIT = (1 << 4), /* require complete, nonempty delta replay */
+ };
+ 
+ struct uci_element
+--- a/uci_internal.h
++++ b/uci_internal.h
+@@ -70,7 +70,7 @@
+ __private void uci_free_element(struct uci_element *e);
+ __private struct uci_element *uci_expand_ptr(struct uci_context *ctx, struct uci_ptr *ptr, bool complete);
+ 
+-__private int uci_load_delta(struct uci_context *ctx, struct uci_package *p);
++__private int uci_load_delta(struct uci_context *ctx, struct uci_package *p, bool strict);
+ __private void uci_flush_delta(struct uci_context *ctx, struct uci_package *p);
+ /* Takes ownership of path, including on failure. */
+ __private void uci_lock_path(struct uci_context *ctx, char *path, bool wait);
+--- a/delta.c
++++ b/delta.c
+@@ -259,8 +259,8 @@
+ 	UCI_THROW(ctx, UCI_ERR_PARSE);
+ }
+ 
+-/* returns the number of changes that were successfully parsed */
+-static int uci_parse_delta(struct uci_context *ctx, FILE *stream, struct uci_package *p)
++/* Return the change count, or a negative error on failed strict replay. */
++static int uci_parse_delta(struct uci_context *ctx, FILE *stream, struct uci_package *p, bool strict)
+ {
+ 	struct uci_parse_context *pctx;
+ 	volatile int changes = 0;
+@@ -272,51 +272,58 @@
+ 	ctx->pctx = pctx;
+ 	pctx->file = stream;
+ 
+-	while (!feof(pctx->file)) {
++	while (!feof(pctx->file) && !ferror(pctx->file)) {
+ 		pctx->pos = 0;
+ 		uci_getln(ctx, 0);
+ 		if (!pctx->buf[0])
+ 			continue;
+ 
+-		/*
+-		 * ignore parse errors in single lines, we want to preserve as much
+-		 * delta as possible
+-		 */
++		/* Reads can recover partial changes. A checked commit must not
++		 * consume edits which no longer apply to the locked revision. */
+ 		UCI_TRAP_SAVE(ctx, error);
+ 		uci_parse_delta_line(ctx, p);
+ 		UCI_TRAP_RESTORE(ctx);
+ 		changes++;
+-error:
+ 		continue;
++error:
++		if (strict) {
++			changes = -ctx->err;
++			break;
++		}
+ 	}
+ 
+-	/* no error happened, we can get rid of the parser context now */
++	if (strict && ferror(stream))
++		changes = -UCI_ERR_IO;
+ 	uci_cleanup(ctx);
+ 	return changes;
+ }
+ 
+-/* returns the number of changes that were successfully parsed */
+-static int uci_load_delta_file(struct uci_context *ctx, struct uci_package *p, char *filename)
++static int uci_load_delta_file(struct uci_context *ctx, struct uci_package *p,
++			       char *filename, bool strict)
+ {
+ 	FILE *volatile stream = NULL;
+ 	volatile int changes = 0;
+ 
+-	UCI_TRAP_SAVE(ctx, done);
++	UCI_TRAP_SAVE(ctx, failed);
+ 	stream = uci_open_stream(ctx, filename, NULL, SEEK_SET, false, false);
++	changes = uci_parse_delta(ctx, stream, p, strict);
+ 	UCI_TRAP_RESTORE(ctx);
+-	changes = uci_parse_delta(ctx, stream, p);
++	goto done;
+ 
++failed:
++	if (strict || stream)
++		changes = -ctx->err;
+ done:
+ 	uci_close_stream(stream);
+ 	return changes;
+ }
+ 
+-/* returns the number of changes that were successfully parsed */
+-__private int uci_load_delta(struct uci_context *ctx, struct uci_package *p)
++/* Checked commits require every saved edit in the selected delta paths. */
++__private int uci_load_delta(struct uci_context *ctx, struct uci_package *p, bool strict)
+ {
+ 	struct uci_element *e;
+ 	char *filename = NULL;
+-	int changes = 0;
++	int changes = 0, ret;
+ 
+ 	if (!p->has_delta)
+ 		return 0;
+@@ -325,10 +332,15 @@
+ 		if ((asprintf(&filename, "%s/%s", e->name, p->e.name) < 0) || !filename)
+ 			UCI_THROW(ctx, UCI_ERR_MEM);
+ 
+-		changes += uci_load_delta_file(ctx, p, filename);
++		ret = uci_load_delta_file(ctx, p, filename, strict);
+ 		free(filename);
++		if (ret < 0)
++			UCI_THROW(ctx, -ret);
++		changes += ret;
+ 	}
+ 
++	if (strict && !changes)
++		UCI_THROW(ctx, UCI_ERR_INVAL);
+ 	ctx->err = 0;
+ 	return changes;
+ }
+--- a/file.c
++++ b/file.c
+@@ -789,7 +789,7 @@
+ 		p->path = uci_strdup(ctx, old->path);
+ 		p->has_delta = true;
+ 		p->uses_conf2 = old->uses_conf2;
+-		if (!uci_load_delta(ctx, p))
++		if (!uci_load_delta(ctx, p, ctx->flags & UCI_FLAG_STRICT_COMMIT))
+ 			goto finished;
+ 	}
+ 	/* overwrite publishes the supplied snapshot. Replaying its previously
+@@ -1000,7 +1000,7 @@
+ 		package->uses_conf2 = conf2;
+ 		package->path = filename;
+ 		package->has_delta = confdir;
+-		uci_load_delta(ctx, package);
++		uci_load_delta(ctx, package, false);
+ 	}
+ 
+ done:
