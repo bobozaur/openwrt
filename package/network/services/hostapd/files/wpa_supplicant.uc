@@ -162,7 +162,9 @@ function enrollment_persist(ifname, iface)
 	let error = ubus.error(true);
 	if (wpas.data.enrollment[ifname] != entry)
 		return;
-	if (result?.status == 'saved' || result?.status == 'conflict') {
+	// A failed reload follows a durable commit. Replaying the original
+	// enrollment here could overwrite a later deliberate configuration revert.
+	if (result?.status in [ 'saved', 'reload_failed', 'conflict' ]) {
 		enrollment_forget(ifname, result.status);
 		return;
 	}
@@ -220,8 +222,8 @@ function enrollment_reconcile(old_if, new_if, generation)
 	let result = ubus.call('uci', 'wireless_enroll', request);
 	if (wpas.data.enrollment[ifname] != entry)
 		return;
-	enrollment_forget(ifname, result?.status == 'saved' ? 'saved' :
-		result?.status == 'conflict' ? 'conflict' : 'unconfirmed');
+	enrollment_forget(ifname, result?.status in [ 'saved', 'reload_failed', 'conflict' ]
+		? result.status : 'unconfirmed');
 }
 
 // Teardown owns the stored native resource; it must not query a freed one.
