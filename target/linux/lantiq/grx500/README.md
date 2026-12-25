@@ -41,6 +41,47 @@ enforces both kernel-bank bounds and the smaller rootfs-bank bound; a successful
 package build alone does not prove the complete image fits. Output is under
 `bin/targets/lantiq/grx500/`.
 
+## Forwarding and VPN acceleration
+
+The Ethernet driver uses threaded NAPI, and new installations default to
+packet steering across CPUs. Existing steering and firewall settings survive
+an upgrade. With hardware flow offloading selected in the firewall, the
+GRX500 Packet Acceleration Engine (PAE) can handle eligible wired TCP/UDP
+lookups, NAT, TTL and checksum updates. Linux still handles egress, including
+bridge forwarding decisions. The driver falls back to software for unsupported
+rules, hash collisions and exhausted hardware resources. Its 4,096 hash slots
+share 120 resource entries, with further limits on MAC addresses and MTUs.
+
+Measure a forwarded connection between two external hosts. Compare
+`ethtool -S wan | grep pae_` before and during a sustained transfer.
+`pae_add_accepted` counts admissions, `pae_active_sessions` counts live
+entries and `pae_return_packets` shows actual traffic returning from the
+engine. Check `pae_capacity_fallbacks`, `pae_stale_returns` and
+`pae_table_failures` alongside throughput, latency under load and CPU use.
+Test both directions and check shaping, accounting and policy routing before
+keeping offload enabled. Keep the same policy and endpoints for comparisons.
+
+VPN processing has separate requirements:
+
+* WireGuard uses the kernel's ChaCha20 and Poly1305 library implementations.
+  The full image builds the MIPS optimizations for both.
+* OpenVPN includes kernel data channel offload (DCO). Check the connection
+  log for actual DCO use; peer capabilities, cipher and configuration matter.
+  DCO moves packet processing into the kernel. Encryption can still use CPU.
+* IPsec ESP and OpenVPN DCO can select kernel Crypto API implementations.
+  `/proc/crypto` lists registered algorithms and drivers. Registration by
+  itself does not establish which driver handled a connection.
+
+The AX50 image has **no EIP97 VPN crypto offload**. The vendor interrupt
+mapping and the big-endian descriptor layout need a GRX500 port. For example,
+with a one-byte segment, first/last flags and five token words, the vendor
+EIP202 command format gives `0x05c00001`. Cross-compiling the Linux 6.18
+SafeXcel command structure for this target gives `0x00008305` in memory.
+Byte swapping alone cannot reconcile the two. A port needs validated
+descriptor packing, interrupt routing, DMA synchronization, reset and
+software fallback. Require kernel algorithm self-tests and on-device
+tunnel traffic, error recovery and CPU measurements before enabling it.
+
 ## Firmware and first use
 
 The `wave600-firmware` package downloads and verifies the pinned vendor archives
