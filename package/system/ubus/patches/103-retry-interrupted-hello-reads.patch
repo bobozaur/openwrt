@@ -1,0 +1,52 @@
+Subject: [PATCH] libubus: finish reading HELLO across signal delivery
+
+The invoke-errors peer can exit while the initial blocking read waits
+for its greeting. A SIGCHLD at this point occasionally fails connection
+setup with EINTR. Accumulate short reads on the stream, retry EINTR and
+still reject EOF before the complete header or payload arrives.
+
+--- a/libubus-io.c
++++ b/libubus-io.c
+@@ -419,6 +419,24 @@
+ 	ubus_refresh_auto_subscribe(ctx);
+ }
+ 
++static bool ubus_read_hello(int fd, void *buf, size_t len)
++{
++	char *p = buf;
++
++	while (len) {
++		ssize_t n = read(fd, p, len);
++
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			return false;
++		p += n;
++		len -= n;
++	}
++
++	return true;
++}
++
+ int ubus_reconnect(struct ubus_context *ctx, const char *path)
+ {
+ 	struct {
+@@ -447,7 +465,7 @@
+ 	if (ctx->sock.fd < 0)
+ 		return UBUS_STATUS_CONNECTION_FAILED;
+ 
+-	if (read(ctx->sock.fd, &hdr, sizeof(hdr)) != sizeof(hdr))
++	if (!ubus_read_hello(ctx->sock.fd, &hdr, sizeof(hdr)))
+ 		goto out_close;
+ 
+ 	if (!ubus_validate_hdr(&hdr.hdr))
+@@ -461,7 +479,7 @@
+ 		goto out_close;
+ 
+ 	memcpy(buf, &hdr.data, sizeof(hdr.data));
+-	if (read(ctx->sock.fd, blob_data(buf), blob_len(buf)) != (ssize_t) blob_len(buf))
++	if (!ubus_read_hello(ctx->sock.fd, blob_data(buf), blob_len(buf)))
+ 		goto out_free;
+ 
+ 	ctx->local_id = be32_to_cpu(hdr.hdr.peer);
