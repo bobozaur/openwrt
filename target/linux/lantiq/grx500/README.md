@@ -61,6 +61,11 @@ engine. Check `pae_capacity_fallbacks`, `pae_stale_returns` and
 Test both directions and check shaping, accounting and policy routing before
 keeping offload enabled. Keep the same policy and endpoints for comparisons.
 
+WAVE600 uses the Linux wireless data path. Its vendor fastpath requires a
+separate DirectConnect integration. The current driver rejects nonzero
+`fastpath` and `rcvry_on` module parameters at probe; changing those options
+prevents radio initialization.
+
 VPN processing has separate requirements:
 
 * WireGuard uses the kernel's ChaCha20 and Poly1305 library implementations.

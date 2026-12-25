@@ -951,6 +951,10 @@ function phy_transition_ready(phy)
 		return;
 	if (transition.finishing) {
 		phy_transition_finish(phy);
+		// Cancellation raced the DOWN event. The caller's start request
+		// was suppressed while paused; retry a failed UP after this event.
+		if (!phy.transition)
+			start_pending(phy_name(phy.name, phy.radio), 0, 100);
 		return;
 	}
 	if (!transition.request)
