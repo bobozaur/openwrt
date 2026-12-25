@@ -371,23 +371,28 @@ export function assoclist(dev) {
 	let ret = {};
 	
 	for (let station in stations) {
+		let signal = station.sta_info.signal_avg ?? station.sta_info.signal;
+		let rx = station.sta_info.rx_bitrate ?? {};
+		let tx = station.sta_info.tx_bitrate ?? {};
+		let rx_rate = rx.bitrate32 ?? rx.bitrate ?? 0;
+		let tx_rate = tx.bitrate32 ?? tx.bitrate ?? 0;
 		let sta = {
 			mac: uc(station.mac),
-			signal: station.sta_info.signal_avg,
+			signal,
 			noise: ifaces[dev].noise,
-			snr: station.sta_info.signal_avg - ifaces[dev].noise,
+			snr: signal != null ? signal - ifaces[dev].noise : null,
 			inactive_time: station.sta_info.inactive_time,
 			rx: {
-				bitrate: format_rate(station.sta_info.rx_bitrate?.bitrate ?? 0),
-				bitrate_raw: station.sta_info.rx_bitrate?.bitrate ?? 0,
+				bitrate: format_rate(rx_rate),
+				bitrate_raw: rx_rate,
 				packets: station.sta_info.rx_packets ?? 0,
-				flags: assoc_flags(station.sta_info.rx_bitrate ?? {}),
+				flags: assoc_flags(rx),
 			},
 			tx: {
-				bitrate: format_rate(station.sta_info.tx_bitrate?.bitrate ?? 0),
-				bitrate_raw: station.sta_info.tx_bitrate?.bitrate ?? 0,
+				bitrate: format_rate(tx_rate),
+				bitrate_raw: tx_rate,
 				packets: station.sta_info.tx_packets ?? 0,
-				flags: assoc_flags(station.sta_info.tx_bitrate ?? {}),
+				flags: assoc_flags(tx),
 			},
 			expected_throughput: format_expected_throughput(station.sta_info.expected_throughput ?? 0),
 			connected_time: station.sta_info.connected_time ?? 0,
@@ -493,14 +498,18 @@ export function info(name) {
 		}
 
 		let stations = assoclist(iface);
+		let samples = 0;
 		for (let k, station in stations) {
-			dev.signal += station.signal;
+			if (station.signal != null) {
+				dev.signal += station.signal;
+				samples++;
+			}
 			dev.bitrate += station.tx.bitrate_raw;
 		}
-		dev.signal /= length(data.assoclist) || 1;
+		dev.signal = samples ? dev.signal / samples : null;
 		dev.bitrate /= length(data.assoclist) || 1;
 		dev.bitrate = format_rate(dev.bitrate);
-		dev.quality = dbm2quality(dev.signal);
+		dev.quality = samples ? dbm2quality(dev.signal) : null;
 
 		if (data.owe_transition_ifname)
 			dev.owe_transition_ifname = data.owe_transition_ifname;

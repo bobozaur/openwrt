@@ -1,0 +1,156 @@
+Subject: [PATCH] nl80211: recover the request socket after transport failure
+
+libnl-tiny advances the outgoing sequence before sendmsg. A lost request
+leaves the expected reply sequence behind, breaking subsequent operations
+in the same VM. Reconnect on transport failure and check subscription
+requests before waiting for a reply. Leave live event listeners in place.
+Balance family references and allocate messages after family resolution.
+
+--- a/lib/nl80211.c
++++ b/lib/nl80211.c
+@@ -2406,20 +2406,38 @@
+ 	return false;
+ }
+ 
++/* libnl consumes a sequence number before sendmsg(). If no reply can be
++ * consumed, a retry needs a fresh sequence space and receive queue. */
++static void
++uc_nl_reset_request_sock(void)
++{
++	nl_socket_free(nl80211_conn.sock);
++	nl80211_conn.sock = NULL;
++}
++
+ static int
+ uc_nl_find_family_id(const char *name)
+ {
+ 	struct genl_family *fam;
++	int id;
+ 
+-	if (!nl80211_conn.cache && genl_ctrl_alloc_cache(nl80211_conn.sock, &nl80211_conn.cache))
+-		return -NLE_NOMEM;
++	if (!nl80211_conn.cache) {
++		id = genl_ctrl_alloc_cache(nl80211_conn.sock, &nl80211_conn.cache);
++		if (id < 0) {
++			uc_nl_reset_request_sock();
++			return id;
++		}
++	}
+ 
+ 	fam = genl_ctrl_search_by_name(nl80211_conn.cache, name);
+ 
+ 	if (!fam)
+ 		return -NLE_OBJ_NOTFOUND;
+ 
+-	return genl_family_get_id(fam);
++	id = genl_family_get_id(fam);
++	genl_family_put(fam);
++
++	return id;
+ }
+ 
+ static int
+@@ -2487,21 +2505,21 @@
+ 	struct { int id; const char *group; } grp = { -NLE_OBJ_NOTFOUND, group };
+ 	struct nl_msg *msg;
+ 	struct nl_cb *cb;
+-	int id, ret;
++	int id, ret, err;
+ 
+ 	if (!uc_nl_connect_sock(&nl80211_conn.sock, false))
+-		return NULL;
+-
+-	msg = nlmsg_alloc();
+-
+-	if (!msg)
+-		err_return(NLE_NOMEM, NULL);
++		return false;
+ 
+ 	id = uc_nl_find_family_id("nlctrl");
+ 
+ 	if (id < 0)
+ 		err_return(-id, NULL);
+ 
++	msg = nlmsg_alloc();
++
++	if (!msg)
++		err_return(NLE_NOMEM, NULL);
++
+ 	genlmsg_put(msg, 0, 0, id, 0, 0, CTRL_CMD_GETFAMILY, 0);
+ 	nla_put_string(msg, CTRL_ATTR_FAMILY_NAME, family);
+ 
+@@ -2512,22 +2530,24 @@
+ 		err_return(NLE_NOMEM, NULL);
+ 	}
+ 
+-	nl_send_auto_complete(nl80211_conn.sock, msg);
+-
+-	ret = 1;
+-
+ 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_ack, &ret);
+ 	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &ret);
+ 	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_subscribe, &grp);
+ 
+-	while (ret > 0)
+-		nl_recvmsgs(nl80211_conn.sock, cb);
++	ret = nl_send_auto_complete(nl80211_conn.sock, msg);
++	while (ret > 0) {
++		err = nl_recvmsgs(nl80211_conn.sock, cb);
++		if (err < 0 && err != -NLE_INTR && ret > 0)
++			ret = err;
++	}
+ 
+ 	nlmsg_free(msg);
+ 	nl_cb_put(cb);
+ 
+-	if (ret < 0)
++	if (ret < 0) {
++		uc_nl_reset_request_sock();
+ 		err_return(ret, NULL);
++	}
+ 
+ 	if (grp.id < 0)
+ 		err_return(grp.id, NULL);
+@@ -3018,11 +3038,6 @@
+ 			flagval = (uint16_t)ucv_int64_get(flags);
+ 	}
+ 
+-	msg = nlmsg_alloc();
+-
+-	if (!msg)
+-		err_return(NLE_NOMEM, NULL);
+-
+ 	cid = ucv_int64_get(cmd);
+ 
+ 	if (cid >= HWSIM_CMD_OFFSET) {
+@@ -3049,6 +3064,11 @@
+ 	if (id < 0)
+ 		err_return(-id, NULL);
+ 
++	msg = nlmsg_alloc();
++
++	if (!msg)
++		err_return(NLE_NOMEM, NULL);
++
+ 	genlmsg_put(msg, 0, 0, id, 0, flagval, cid, 0);
+ 
+ 	/* Both selectors address the same netlink attribute. Never emit two
+@@ -3084,6 +3104,9 @@
+ 	ret = nl_send_auto_complete(sock, msg);
+ 	seq = nlmsg_hdr(msg)->nlmsg_seq;
+ 
++	if (ret < 0 && !evsock)
++		uc_nl_reset_request_sock();
++
+ 	while (ret > 0 && st.state < STATE_REPLIED) {
+ 		int err;
+ 
+@@ -3106,6 +3129,8 @@
+ 			overrun = true;
+ 		}
+ 		else if (err < 0 && err != -NLE_INTR && ret > 0) {
++			if (!evsock)
++				uc_nl_reset_request_sock();
+ 			ret = err;
+ 		}
+ 	}
