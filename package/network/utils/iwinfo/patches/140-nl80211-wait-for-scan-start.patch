@@ -1,0 +1,30 @@
+Subject: [PATCH] iwinfo: ignore scan completions queued before scan start
+
+The event socket is already subscribed when the command socket requests
+a scan. A previous scan on the same interface can finish during that
+window. Require the start notification before accepting a terminal event.
+
+--- a/iwinfo_nl80211.h
++++ b/iwinfo_nl80211.h
+@@ -49,6 +49,7 @@
+ 
+ struct nl80211_event_conveyor {
+ 	unsigned int ifindex;
++	bool started;
+ 	int recv;
+ };
+ 
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -655,6 +655,11 @@ static int nl80211_wait_cb(struct nl_msg *msg, void *arg)
+ 	    nla_get_u32(attr[NL80211_ATTR_IFINDEX]) != cv->ifindex)
+ 		return NL_SKIP;
+ 
++	if (gnlh->cmd == NL80211_CMD_TRIGGER_SCAN)
++		cv->started = true;
++	if (!cv->started)
++		return NL_SKIP;
++
+ 	if (gnlh->cmd == NL80211_CMD_NEW_SCAN_RESULTS ||
+ 	    gnlh->cmd == NL80211_CMD_SCAN_ABORTED)
+ 	{

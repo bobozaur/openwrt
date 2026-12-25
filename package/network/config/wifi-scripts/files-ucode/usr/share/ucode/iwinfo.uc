@@ -609,7 +609,7 @@ export function scan(dev) {
 		return null;
 	}
 
-	let listener, wake, res, err;
+	let listener, wake, res, err, started;
 	try {
 		// Subscribe before the separate command socket submits the request.
 		// Keep the first owned result even when another radio reports later
@@ -617,12 +617,21 @@ export function scan(dev) {
 		listener = nl80211.listener((event) => {
 			if (res || err || event.msg?.ifindex != ifindex)
 				return;
+			// A previous scan on this interface can finish between
+			// subscription and acceptance of our request.
+			if (event.cmd == nl80211.const.NL80211_CMD_TRIGGER_SCAN) {
+				started = true;
+				return;
+			}
+			if (!started)
+				return;
 			res = event;
 			// A deferred event may run before the loop's poll phase. A
 			// positive wake survives that phase's expired-timer snapshot;
 			// never stop a caller's event loop to finish this request.
 			wake ??= uloop.timer(1, () => {});
 		}, [
+			nl80211.const.NL80211_CMD_TRIGGER_SCAN,
 			nl80211.const.NL80211_CMD_NEW_SCAN_RESULTS,
 			nl80211.const.NL80211_CMD_SCAN_ABORTED,
 		]);
