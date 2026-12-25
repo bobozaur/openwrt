@@ -1,0 +1,101 @@
+Subject: [PATCH] wifi: cfg80211: avoid per-link station allocations without MLO
+
+Single-link radios such as WAVE never report MLO station links. Avoid
+fifteen small allocations per station lookup and dump iteration on them.
+Keep the full array on MLO-capable radios, including during association,
+and release partial allocations on error through the existing cleanup.
+
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -8552,6 +8552,21 @@
+ 	return -EMSGSIZE;
+ }
+ 
++static int nl80211_alloc_sta_links(struct wiphy *wiphy,
++				   struct station_info *sinfo)
++{
++	if (!(wiphy->flags & WIPHY_FLAG_SUPPORTS_MLO))
++		return 0;
++
++	for (int i = 0; i < ARRAY_SIZE(sinfo->links); i++) {
++		sinfo->links[i] = kzalloc_obj(*sinfo->links[i]);
++		if (!sinfo->links[i])
++			return -ENOMEM;
++	}
++
++	return 0;
++}
++
+ static int nl80211_dump_station(struct sk_buff *skb,
+ 				struct netlink_callback *cb)
+ {
+@@ -8619,14 +8634,9 @@
+ 		/* AGGREGATED phase: fetch sinfo from driver once per station */
+ 		if (ctx->phase == NL80211_DUMP_STA_PHASE_AGGREGATED) {
+ 			memset(&ctx->sinfo, 0, sizeof(ctx->sinfo));
+-			for (int i = 0; i < IEEE80211_MLD_MAX_NUM_LINKS; i++) {
+-				ctx->sinfo.links[i] =
+-					kzalloc_obj(*ctx->sinfo.links[0]);
+-				if (!ctx->sinfo.links[i]) {
+-					err = -ENOMEM;
+-					goto out_err_release;
+-				}
+-			}
++			err = nl80211_alloc_sta_links(&rdev->wiphy, &ctx->sinfo);
++			if (err)
++				goto out_err_release;
+ 
+ 			if (ctx->filter_mac) {
+ 				if (ctx->sta_idx > 0) {
+@@ -8762,7 +8772,7 @@
+ 	struct station_info sinfo;
+ 	struct sk_buff *msg;
+ 	u8 *mac_addr = NULL;
+-	int err, i;
++	int err;
+ 
+ 	memset(&sinfo, 0, sizeof(sinfo));
+ 
+@@ -8777,24 +8787,18 @@
+ 	if (!rdev->ops->get_station)
+ 		return -EOPNOTSUPP;
+ 
+-	for (i = 0; i < IEEE80211_MLD_MAX_NUM_LINKS; i++) {
+-		sinfo.links[i] = kzalloc_obj(*sinfo.links[0]);
+-		if (!sinfo.links[i]) {
+-			cfg80211_sinfo_release_content(&sinfo);
+-			return -ENOMEM;
+-		}
+-	}
++	err = nl80211_alloc_sta_links(&rdev->wiphy, &sinfo);
++	if (err)
++		goto out_release;
+ 
+ 	err = rdev_get_station(rdev, wdev, mac_addr, &sinfo);
+-	if (err) {
+-		cfg80211_sinfo_release_content(&sinfo);
+-		return err;
+-	}
++	if (err)
++		goto out_release;
+ 
+ 	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+ 	if (!msg) {
+-		cfg80211_sinfo_release_content(&sinfo);
+-		return -ENOMEM;
++		err = -ENOMEM;
++		goto out_release;
+ 	}
+ 
+ 	if (sinfo.valid_links)
+@@ -8808,6 +8812,10 @@
+ 	}
+ 
+ 	return genlmsg_reply(msg, info);
++
++out_release:
++	cfg80211_sinfo_release_content(&sinfo);
++	return err;
+ }
+ 
+ int cfg80211_check_station_change(struct wiphy *wiphy,
