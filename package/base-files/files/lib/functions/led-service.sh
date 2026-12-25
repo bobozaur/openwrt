@@ -252,16 +252,19 @@ led_turnoff() {
 }
 
 led_turnon() {
-	led_turnoff || return $?
-	[ "$(uci -q get system.@system[-1].leds_off)" != 1 ] || return 0
+	local ret=0
+	led_turnoff || ret=$?
+	[ "$(uci -q get system.@system[-1].leds_off)" != 1 ] || return "$ret"
 	. /etc/diag.sh
 	if type set_led_state >/dev/null 2>&1; then
-		set_led_state done || return $?
+		set_led_state done || ret=$?
 	else
 		# Target-specific diag.sh implementations expose only set_state.
-		set_state done || return $?
+		set_state done || ret=$?
 	fi
-	led_start
+	# A missing diagnostic LED does not prevent independent triggers.
+	led_start || return $?
+	return "$ret"
 }
 
 led_blink() {
