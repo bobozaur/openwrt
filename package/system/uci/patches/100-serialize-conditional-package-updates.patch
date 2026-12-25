@@ -210,11 +210,12 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  
  	if (create) {
  		flags |= O_CREAT;
-@@ -214,11 +299,11 @@
+@@ -214,14 +299,26 @@
  		UCI_THROW(ctx, UCI_ERR_NOTFOUND);
  	}
  
 -	fd = open(filename, flags, mode);
++retry:
 +	fd = held ? fcntl(ctx->lock_fd, F_DUPFD_CLOEXEC, 0) : open(filename, flags, mode);
  	if (fd < 0)
  		goto error;
@@ -224,7 +225,21 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  	if ((ret < 0) && (errno != ENOSYS))
  		goto error_close;
  
-@@ -232,7 +317,6 @@
++	/* A commit may replace a package and consume its delta while a
++	 * reader waits for the old inode. Load both from the same commit. */
++	if (!held && !write) {
++		struct stat current;
++		if (fstat(fd, &statbuf) || stat(filename, &current))
++			goto error_close;
++		if (statbuf.st_dev != current.st_dev || statbuf.st_ino != current.st_ino) {
++			close(fd);
++			goto retry;
++		}
++	}
+ 	ret = lseek(fd, 0, pos);
+ 
+ 	if (ret < 0)
+@@ -232,7 +329,6 @@
  		goto done;
  
  error_unlock:
@@ -232,7 +247,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  error_close:
  	close(fd);
  error:
-@@ -243,15 +327,11 @@
+@@ -243,15 +339,11 @@
  
  __private void uci_close_stream(FILE *stream)
  {
@@ -313,7 +328,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  
  	if (!p->path && overwrite)
  		p->path = uci_config_path(ctx, p->e.name, p->uses_conf2);
-@@ -755,78 +772,108 @@
+@@ -755,78 +772,109 @@
  	filename = alloca(sz + 1);
  	snprintf(filename, sz + 1, "%s/.%s.uci-XXXXXX", confdir, p->e.name);
  
@@ -425,15 +440,16 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +	close(ctx->lock_fd);
 +	ctx->lock_fd = next_fd;
 +	next_fd = -1;
-+	if (fsync(dir_fd))
-+		UCI_THROW(ctx, UCI_ERR_IO);
-+	/* Never consume saved edits until the configuration is durably published. */
++	/* A successful rename is already visible to the next reader. */
++	ret = fsync(dir_fd);
 +	if (p->has_delta)
 +		uci_flush_delta(ctx, p);
 +	uci_foreach_element_safe(&p->delta, tmp, e)
 +		uci_free_delta(uci_to_delta(e));
 +	uci_foreach_element_safe(&p->saved_delta, tmp, e)
 +		uci_free_delta(uci_to_delta(e));
++	if (ret)
++		UCI_THROW(ctx, UCI_ERR_IO);
 +finished:
 +	UCI_TRAP_RESTORE(ctx);
 +
@@ -483,7 +499,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  }
  
  
-@@ -952,7 +999,7 @@
+@@ -952,7 +1000,7 @@
  		package->uses_conf2 = conf2;
  		package->path = filename;
  		package->has_delta = confdir;
@@ -569,7 +585,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  	return changes;
 +}
 +
-+/* Called only after durable configuration publication, with its package locked.
++/* Called only after visible configuration publication, with its package locked.
 + * Keep loading and consuming deltas separate: export/rename can still fail. */
 +__private void uci_flush_delta(struct uci_context *ctx, struct uci_package *p)
 +{
