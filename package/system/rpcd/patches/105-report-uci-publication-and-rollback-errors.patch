@@ -1,0 +1,490 @@
+Subject: [PATCH] rpcd: preserve UCI write errors and protect pending Apply
+
+Read status before unloading the package. Notify services of a visible
+rename even on a subsequent sync error. Hold the package lock across a
+rollback snapshot and its commit, and publish copies by rename. Reject
+overlapping Apply requests, unwind partial checked applies, and keep a
+failed config restore available for retry. Unchecked Apply remains a
+sequence of individual commits.
+
+--- a/uci.c
++++ b/uci.c
+@@ -260,6 +260,17 @@
+ 	}
+ }
+ 
++/* uci_unload() starts a new UCI operation and clears the previous error. */
++static int
++rpc_uci_finish(struct uci_package *p, int status)
++{
++	if (!status)
++		status = rpc_uci_status();
++	if (p)
++		uci_unload(cursor, p);
++	return status;
++}
++
+ /*
+  * Clear all save directories from the uci cursor and append the given path
+  * as new save directory.
+@@ -803,19 +814,15 @@
+ 		}
+ 	}
+ 
+-	if (!err)
++	if (!err && !uci_save(cursor, p))
+ 	{
+-		uci_save(cursor, p);
+-
+ 		blob_buf_init(&buf, 0);
+ 		blobmsg_add_string(&buf, "section", ptr.section);
+ 		ubus_send_reply(ctx, req, buf.head);
+ 	}
+ 
+ out:
+-	uci_unload(cursor, p);
+-
+-	return err ? err : rpc_uci_status();
++	return rpc_uci_finish(p, err);
+ }
+ 
+ /*
+@@ -955,9 +962,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	uci_unload(cursor, p);
+-
+-	return err ? err : rpc_uci_status();
++	return rpc_uci_finish(p, err);
+ }
+ 
+ /*
+@@ -1087,9 +1092,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	uci_unload(cursor, p);
+-
+-	return err ? err : rpc_uci_status();
++	return rpc_uci_finish(p, err);
+ }
+ 
+ static int
+@@ -1138,9 +1141,7 @@
+ 	uci_save(cursor, p);
+ 
+ out:
+-	uci_unload(cursor, p);
+-
+-	return rpc_uci_status();
++	return rpc_uci_finish(p, 0);
+ }
+ 
+ static int
+@@ -1195,9 +1196,7 @@
+ 	if (!err)
+ 		uci_save(cursor, p);
+ 
+-	uci_unload(cursor, p);
+-
+-	return err ? err : rpc_uci_status();
++	return rpc_uci_finish(p, err);
+ }
+ 
+ static void
+@@ -1682,11 +1681,53 @@
+ 	return rv;
+ }
+ 
++static int rpc_uci_copy_file(const char *src, const char *target, const char *file);
++
++static int
++rpc_uci_apply_config(struct ubus_context *ctx, const char *config, const char *savedir)
++{
++	struct uci_package *p = NULL;
++	int err = UCI_ERR_IO, status = UBUS_STATUS_UNKNOWN_ERROR;
++
++	if (savedir && uci_trylock(cursor, config))
++		return rpc_uci_status();
++
++	if (uci_load(cursor, config, &p)) {
++		status = rpc_uci_status();
++		goto out;
++	}
++
++	/* Snapshot the exact revision about to be committed. A temporary
++	 * conf2dir override cannot be rolled back through /etc/config. */
++	if (savedir && (p->uses_conf2 ||
++	    rpc_uci_copy_file(savedir, RPC_SNAPSHOT_DELTA, config) ||
++	    rpc_uci_copy_file(RPC_UCI_DIR, RPC_SNAPSHOT_FILES, config)))
++		goto out;
++
++	err = uci_commit(cursor, &p, false);
++	status = rpc_uci_status();
++	if (savedir && err && err != UCI_ERR_PUBLISHED) {
++		char path[PATH_MAX];
++
++		snprintf(path, sizeof(path), RPC_SNAPSHOT_FILES "%s", config);
++		unlink(path);
++	}
++out:
++	if (p)
++		uci_unload(cursor, p);
++	if (savedir)
++		uci_unlock(cursor);
++
++	/* A post-rename sync failure is visible even though it must be reported. */
++	if (!err || err == UCI_ERR_PUBLISHED)
++		rpc_uci_trigger_event(ctx, config);
++	return status;
++}
++
+ static int
+ rpc_uci_revert_commit(struct ubus_context *ctx, struct blob_attr *msg, bool commit)
+ {
+ 	struct blob_attr *tb[__RPC_C_MAX];
+-	struct uci_package *p = NULL;
+ 	struct uci_ptr ptr = { 0 };
+ 
+ 	if (apply_sid[0])
+@@ -1704,21 +1745,11 @@
+ 	ptr.package = blobmsg_data(tb[RPC_C_CONFIG]);
+ 
+ 	if (commit)
+-	{
+-		if (!uci_load(cursor, ptr.package, &p))
+-		{
+-			uci_commit(cursor, &p, false);
+-			uci_unload(cursor, p);
+-			rpc_uci_trigger_event(ctx, blobmsg_get_string(tb[RPC_C_CONFIG]));
+-		}
+-	}
+-	else
+-	{
+-		if (!uci_lookup_ptr(cursor, &ptr, NULL, true) && ptr.p)
+-		{
+-			uci_revert(cursor, &ptr);
+-			uci_unload(cursor, ptr.p);
+-		}
++		return rpc_uci_apply_config(ctx, ptr.package, NULL);
++
++	if (!uci_lookup_ptr(cursor, &ptr, NULL, true) && ptr.p) {
++		uci_revert(cursor, &ptr);
++		return rpc_uci_finish(ptr.p, 0);
+ 	}
+ 
+ 	return rpc_uci_status();
+@@ -1803,40 +1834,54 @@
+ }
+ 
+ static int
+-rpc_uci_apply_config(struct ubus_context *ctx, char *config)
+-{
+-	struct uci_package *p = NULL;
+-
+-	if (!uci_load(cursor, config, &p)) {
+-		uci_commit(cursor, &p, false);
+-		uci_unload(cursor, p);
+-	}
+-	rpc_uci_trigger_event(ctx, config);
+-
+-	return 0;
+-}
+-
+-static void
+ rpc_uci_copy_file(const char *src, const char *target, const char *file)
+ {
+-	char tmp[256];
++	char tmp[PATH_MAX], path[PATH_MAX], dest[PATH_MAX];
++	struct stat st, dst;
+ 	FILE *in, *out;
++	size_t len;
++	int fd, rc = UBUS_STATUS_UNKNOWN_ERROR;
+ 
+-	snprintf(tmp, sizeof(tmp), "%s%s", src, file);
++	if (snprintf(tmp, sizeof(tmp), "%s%s", src, file) >= sizeof(tmp))
++		return rc;
+ 	in = fopen(tmp, "rb");
+-	snprintf(tmp, sizeof(tmp), "%s%s", target, file);
+-	out = fopen(tmp, "wb+");
+-	if (in && out)
+-		while (!feof(in)) {
+-			int len = fread(tmp, 1, sizeof(tmp), in);
+-
+-			if(len > 0)
+-				fwrite(tmp, 1, len, out);
+-		}
+-	if(in)
+-		fclose(in);
+-	if(out)
+-		fclose(out);
++	if (!in)
++		return rc;
++	if (fstat(fileno(in), &st) || !S_ISREG(st.st_mode) ||
++	    snprintf(path, sizeof(path), "%s%s", target, file) >= sizeof(path))
++		goto done;
++	/* Follow existing config symlinks, as UCI does. Never truncate a live
++	 * config or expose a partial snapshot if storage runs out. */
++	if (lstat(path, &dst)) {
++		if (errno != ENOENT)
++			goto done;
++		strcpy(dest, path);
++	} else if (!realpath(path, dest))
++		goto done;
++	if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", dest) >= sizeof(tmp))
++		goto done;
++	fd = mkstemp(tmp);
++	if (fd < 0)
++		goto done;
++	out = fdopen(fd, "wb");
++	if (!out) {
++		close(fd);
++		goto remove;
++	}
++	while ((len = fread(path, 1, sizeof(path), in)) > 0)
++		if (fwrite(path, 1, len, out) != len)
++			break;
++	if (!len && !ferror(in) && !fflush(out) && !fchmod(fd, st.st_mode & 0777) &&
++	    !fsync(fd))
++		rc = 0;
++	if (fclose(out) || rc || rename(tmp, dest))
++		rc = UBUS_STATUS_UNKNOWN_ERROR;
++remove:
++	if (rc)
++		unlink(tmp);
++done:
++	fclose(in);
++	return rc;
+ }
+ 
+ static int
+@@ -1845,9 +1890,6 @@
+ 	struct stat s;
+ 	int i, c = 0;
+ 
+-	if (gl->gl_pathc < 3)
+-		return UBUS_STATUS_NO_DATA;
+-
+ 	for (i = 0; i < gl->gl_pathc; i++) {
+ 		char *config = basename(gl->gl_pathv[i]);
+ 
+@@ -1866,10 +1908,10 @@
+ 	return 0;
+ }
+ 
+-static void
++static int
+ rpc_uci_do_rollback(struct ubus_context *ctx, glob_t *gl)
+ {
+-	int i, deny;
++	int i, deny, err, rc = 0;
+ 	char tmp[PATH_MAX];
+ 	const char *dirname;
+ 
+@@ -1888,22 +1930,33 @@
+ 		mkdir(tmp, 0700);
+ 	}
+ 
+-	/* avoid merging unrelated uci changes when restoring old configs */
+-	rpc_uci_replace_savedir("/dev/null");
+-
+ 	for (i = 0; i < gl->gl_pathc; i++) {
+ 		char *config = basename(gl->gl_pathv[i]);
+ 
+ 		if (*config == '.')
+ 			continue;
+ 
+-		rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
+-		rpc_uci_apply_config(ctx, config);
++		if (uci_trylock(cursor, config)) {
++			rc = UBUS_STATUS_UNKNOWN_ERROR;
++			continue;
++		}
+ 
+-		if (deny)
++		err = rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
++		uci_unlock(cursor);
++		if (err) {
++			rc = UBUS_STATUS_UNKNOWN_ERROR;
+ 			continue;
++		}
++		if (!deny && rpc_uci_copy_file(RPC_SNAPSHOT_DELTA, tmp, config))
++			rc = UBUS_STATUS_UNKNOWN_ERROR;
++		unlink(gl->gl_pathv[i]);
++		rpc_uci_trigger_event(ctx, config);
++	}
+ 
+-		rpc_uci_copy_file(RPC_SNAPSHOT_DELTA, tmp, config);
++	if (rc) {
++		/* Only unrecovered configs remain for a manual or timed retry. */
++		uloop_timeout_set(&apply_timer, 5000);
++		return rc;
+ 	}
+ 
+ 	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
+@@ -1912,6 +1965,7 @@
+ 	uloop_timeout_cancel(&apply_timer);
+ 	memset(apply_sid, 0, sizeof(apply_sid));
+ 	apply_ctx = NULL;
++	return 0;
+ }
+ 
+ static void
+@@ -1921,8 +1975,10 @@
+ 	char tmp[PATH_MAX];
+ 
+ 	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
+-	if (glob(tmp, GLOB_PERIOD, NULL, &gl) < 0)
++	if (glob(tmp, GLOB_PERIOD, NULL, &gl)) {
++		uloop_timeout_set(&apply_timer, 5000);
+ 		return;
++	}
+ 
+ 	rpc_uci_do_rollback(apply_ctx, &gl);
+ 
+@@ -1949,7 +2005,7 @@
+ 	if (tb[RPC_T_ROLLBACK])
+ 		rollback = blobmsg_get_bool(tb[RPC_T_ROLLBACK]);
+ 
+-	if (apply_sid[0] && rollback)
++	if (apply_sid[0])
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 	if (!tb[RPC_T_SESSION])
+@@ -1963,64 +2019,60 @@
+ 	rpc_uci_purge_dir(RPC_SNAPSHOT_FILES);
+ 	rpc_uci_purge_dir(RPC_SNAPSHOT_DELTA);
+ 
+-	if (!apply_sid[0]) {
+-		dirname = rpc_session_dirname(sid);
+-
+-		if (!dirname)
+-			return UBUS_STATUS_NOT_FOUND;
+-
+-		rpc_uci_set_savedir(tb[RPC_T_SESSION]);
+-
+-		mkdir(RPC_SNAPSHOT_FILES, 0700);
+-		mkdir(RPC_SNAPSHOT_DELTA, 0700);
+-
+-		snprintf(tmp, sizeof(tmp), RPC_UCI_SAVEDIR_PREFIX "%s/*", dirname);
+-		if (glob(tmp, GLOB_PERIOD, NULL, &gl) < 0)
+-			return UBUS_STATUS_NOT_FOUND;
+-
+-		snprintf(tmp, sizeof(tmp), RPC_UCI_SAVEDIR_PREFIX "%s/", dirname);
++	dirname = rpc_session_dirname(sid);
++	if (!dirname)
++		return UBUS_STATUS_NOT_FOUND;
++	rpc_uci_set_savedir(tb[RPC_T_SESSION]);
++	if (rollback && (mkdir(RPC_SNAPSHOT_FILES, 0700) ||
++			 mkdir(RPC_SNAPSHOT_DELTA, 0700)))
++		return UBUS_STATUS_UNKNOWN_ERROR;
+ 
+-		ret = rpc_uci_apply_access(sid, &gl);
+-		if (ret) {
+-			globfree(&gl);
+-			return ret;
+-		}
++	snprintf(tmp, sizeof(tmp), RPC_UCI_SAVEDIR_PREFIX "%s/*", dirname);
++	if (glob(tmp, GLOB_PERIOD, NULL, &gl))
++		return UBUS_STATUS_NOT_FOUND;
++	snprintf(tmp, sizeof(tmp), RPC_UCI_SAVEDIR_PREFIX "%s/", dirname);
+ 
+-		/* copy SID early because rpc_uci_apply_config() will clobber buf */
+-		if (rollback)
+-			strncpy(apply_sid, sid, RPC_SID_LEN);
+-
+-		for (i = 0; i < gl.gl_pathc; i++) {
+-			char *config = basename(gl.gl_pathv[i]);
+-			struct stat s;
++	ret = rpc_uci_apply_access(sid, &gl);
++	if (ret) {
++		globfree(&gl);
++		return ret;
++	}
+ 
+-			if (*config == '.')
+-				continue;
++	/* Copy SID early because rpc_uci_apply_config() will clobber buf. */
++	if (rollback) {
++		strncpy(apply_sid, sid, RPC_SID_LEN);
++		apply_ctx = ctx;
++		apply_timer.cb = rpc_uci_apply_timeout;
++	}
+ 
+-			if (stat(gl.gl_pathv[i], &s) || !s.st_size)
+-				continue;
++	for (i = 0; i < gl.gl_pathc; i++) {
++		char *config = basename(gl.gl_pathv[i]);
++		struct stat s;
+ 
+-			rpc_uci_copy_file(RPC_UCI_DIR, RPC_SNAPSHOT_FILES, config);
+-			rpc_uci_copy_file(tmp, RPC_SNAPSHOT_DELTA, config);
+-			rpc_uci_apply_config(ctx, config);
++		if (*config == '.')
++			continue;
++		if (stat(gl.gl_pathv[i], &s)) {
++			ret = UBUS_STATUS_UNKNOWN_ERROR;
++			break;
+ 		}
++		if (!s.st_size)
++			continue;
++		ret = rpc_uci_apply_config(ctx, config, rollback ? tmp : NULL);
++		if (ret)
++			break;
++	}
++	globfree(&gl);
+ 
+-		globfree(&gl);
+-
+-		if (rollback) {
+-			/* Clamp to a sane range to avoid signed overflow of the
+-			 * millisecond value for a large (or, via uint32 wraparound,
+-			 * negative) client supplied timeout, which would otherwise
+-			 * fire the rollback timer immediately. */
+-			int msecs = (timeout > 0 && timeout <= INT_MAX / 1000)
+-				? timeout * 1000 : INT_MAX;
+-			apply_timer.cb = rpc_uci_apply_timeout;
++	if (rollback) {
++		/* Avoid signed overflow in the millisecond timeout. */
++		int msecs = (timeout > 0 && timeout <= INT_MAX / 1000)
++			? timeout * 1000 : INT_MAX;
++		if (ret)
++			rpc_uci_apply_timeout(&apply_timer);
++		else
+ 			uloop_timeout_set(&apply_timer, msecs);
+-			apply_ctx = ctx;
+-		}
+ 	}
+-
+-	return 0;
++	return ret;
+ }
+ 
+ static int
+@@ -2064,6 +2116,7 @@
+ 	char tmp[PATH_MAX];
+ 	glob_t gl;
+ 	char *sid;
++	int ret;
+ 
+ 	blobmsg_parse(rpc_uci_rollback_policy, __RPC_B_MAX, tb,
+ 	              blob_data(msg), blob_len(msg));
+@@ -2080,14 +2133,14 @@
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 	snprintf(tmp, sizeof(tmp), "%s/*", RPC_SNAPSHOT_FILES);
+-	if (glob(tmp, GLOB_PERIOD, NULL, &gl) < 0)
++	if (glob(tmp, GLOB_PERIOD, NULL, &gl))
+ 		return UBUS_STATUS_NOT_FOUND;
+ 
+-	rpc_uci_do_rollback(ctx, &gl);
++	ret = rpc_uci_do_rollback(ctx, &gl);
+ 
+ 	globfree(&gl);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int
