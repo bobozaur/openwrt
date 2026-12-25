@@ -190,7 +190,12 @@ function apsta_fail(tx, reason)
 	if (hostapd.data.apsta_pending[tx.phy] != tx)
 		return;
 	hostapd.printf(`AP/STA transition on ${tx.phy} failed: ${reason}`);
-	apsta_cancel(tx.phy, true);
+	// An independently selected fallback channel remains usable when
+	// station creation fails. A following AP still requires its peer.
+	let keep = tx.phase == 'resuming' && !tx.follow && !tx.target &&
+		tx.iface && hostapd.interfaces[tx.phy] == tx.iface &&
+		tx.iface.channel_status()?.ready;
+	apsta_cancel(tx.phy, !keep);
 }
 
 function apsta_deadline(tx, milliseconds)

@@ -156,8 +156,9 @@ function enrollment_persist(ifname, iface)
 		enrollment_forget(ifname, 'unrepresentable credential');
 		return;
 	}
-	let request = { ...entry.owner.config.uci, values };
-	delete entry.confirmation;
+	// Once a reply is ambiguous, only confirm the original desired state.
+	// A later operator revert must not make the old write eligible again.
+	let request = entry.confirmation ?? { ...entry.owner.config.uci, values };
 	let result = ubus.call('uci', 'wireless_enroll', request);
 	let error = ubus.error(true);
 	if (wpas.data.enrollment[ifname] != entry)
@@ -168,7 +169,7 @@ function enrollment_persist(ifname, iface)
 		enrollment_forget(ifname, result.status);
 		return;
 	}
-	if (!result?.status && (error == null || index([
+	if (!entry.confirmation && !result?.status && (error == null || index([
 	    libubus.STATUS_TIMEOUT, libubus.STATUS_CONNECTION_FAILED,
 	    libubus.STATUS_UNKNOWN_ERROR ], error) >= 0)) {
 		// A committed publication can lose its reply before config.change
@@ -218,7 +219,6 @@ function enrollment_reconcile(old_if, new_if, generation)
 	// This request can only re-sync already-published values; runtime equality
 	// is never a durable saved acknowledgment and unsaved disk cannot be changed.
 	entry.retry?.cancel();
-	delete entry.confirmation;
 	let result = ubus.call('uci', 'wireless_enroll', request);
 	if (wpas.data.enrollment[ifname] != entry)
 		return;
@@ -415,9 +415,12 @@ function iface_start(phydev, iface)
 		return false;
 	}
 	let transition = wpas.data.config[phydev.name]?.transition;
-	if (transition?.phase == 'resuming' && transition.frequency > 0)
-		wpas.interfaces[ifname].config('freq_list', [ transition.frequency ]);
 	iface.running = true;
+	if (transition?.phase == 'resuming' && transition.frequency > 0 &&
+	    !wpas.interfaces[ifname].config('freq_list', [ transition.frequency ])) {
+		iface_stop(iface);
+		return false;
+	}
 	return true;
 }
 
@@ -540,10 +543,23 @@ function phy_dev_open(phy_name)
 	return phy_open(phy.name, phy.radio);
 }
 
-function cancel_start(phy)
+function finish_start(phy, status)
+{
+	let req = phy.resume_request;
+	delete phy.resume_request;
+	req?.reply(null, status);
+}
+
+function cancel_start_timer(phy)
 {
 	phy.start_timer?.cancel();
 	delete phy.start_timer;
+}
+
+function cancel_start(phy)
+{
+	cancel_start_timer(phy);
+	finish_start(phy, libubus.STATUS_UNKNOWN_ERROR);
 }
 
 function start_pending(phy_name, attempt, delay)
@@ -552,7 +568,7 @@ function start_pending(phy_name, attempt, delay)
 	if (!phy || !phy.data)
 		return;
 
-	cancel_start(phy);
+	cancel_start_timer(phy);
 	if (phy.transition?.phase == 'paused')
 		return;
 
@@ -578,13 +594,17 @@ function start_pending(phy_name, attempt, delay)
 			if (!iface_start(phydev, phy.data[ifname]))
 				failed = true;
 
-	if (!failed || wpas.data.config[phy_name] != phy || phy.generation != generation)
+	if (wpas.data.config[phy_name] != phy || phy.generation != generation)
 		return;
+	if (!failed)
+		return finish_start(phy, 0);
 	attempt ??= 0;
 	if (attempt < 4)
 		start_pending(phy_name, attempt + 1, 250 << attempt);
-	else
+	else {
 		wpas.printf(`Failed to start pending interfaces on ${phy_name} after retries`);
+		finish_start(phy, libubus.STATUS_UNKNOWN_ERROR);
+	}
 }
 
 function phy_name(phy, radio)
@@ -1236,6 +1256,8 @@ let main_obj = {
 				return;
 			}
 			if (!transition && req.args.action == 'cancel') {
+				if (phy.resume_request?.args.token == req.args.token)
+					finish_start(phy, libubus.STATUS_UNKNOWN_ERROR);
 				// A previous UP failure retains its exact native owner. The
 				// ordinary start path can restore that resource without re-add.
 				for (let ifname, entry in phy.data)
@@ -1252,6 +1274,7 @@ let main_obj = {
 			    transition.generation != phy.generation)
 				return libubus.STATUS_NOT_FOUND;
 			if (req.args.action == 'cancel') {
+				finish_start(phy, libubus.STATUS_UNKNOWN_ERROR);
 				let restored = phy_transition_finish(phy);
 				start_pending(req.args.phy);
 				return restored ? 0 : libubus.STATUS_UNKNOWN_ERROR;
@@ -1264,13 +1287,12 @@ let main_obj = {
 			}
 			if (req.args.action != 'resume' || req.args.frequency < 0)
 				return libubus.STATUS_INVALID_ARGUMENT;
-			if (transition.request || transition.finishing)
+			if (transition.request || transition.finishing || phy.resume_request)
 				return libubus.STATUS_PERMISSION_DENIED;
 			transition.phase = 'resuming';
 			transition.frequency = req.args.frequency;
 			if (!transition.frequency) {
-				if (!phy_transition_finish(phy))
-					return libubus.STATUS_UNKNOWN_ERROR;
+				phy_transition_finish(phy);
 			} else {
 				phy_transition_lease(req.args.phy, phy, 35000);
 				for (let ifname, entry in phy.data) {
@@ -1284,6 +1306,13 @@ let main_obj = {
 				}
 			}
 			start_pending(req.args.phy);
+			// A pending VIF can still come up within the AP's resume
+			// deadline. Complete this request on success or exhaustion.
+			if (phy.start_timer) {
+				req.defer();
+				phy.resume_request = req;
+				return;
+			}
 			for (let ifname in phy.data)
 				if (!wpas.interfaces[ifname])
 					return libubus.STATUS_UNKNOWN_ERROR;
