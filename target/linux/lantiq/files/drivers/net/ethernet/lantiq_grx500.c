@@ -1180,7 +1180,7 @@ static int grx500_p2p_start(struct grx500_eth_board *board)
 	return 0;
 }
 
-static unsigned int grx500_reap_tx(struct grx500_eth *eth)
+static unsigned int grx500_reap_tx(struct grx500_eth *eth, struct sk_buff **done)
 {
 	unsigned int completed = 0, bytes = 0;
 
@@ -1201,7 +1201,10 @@ static unsigned int grx500_reap_tx(struct grx500_eth *eth)
 		bytes += buffer->skb->len;
 		dma_unmap_single(eth->device, buffer->dma,
 				 buffer->mapped_length, DMA_TO_DEVICE);
-		dev_consume_skb_any(buffer->skb);
+		if (done)
+			done[completed] = buffer->skb;
+		else
+			dev_consume_skb_any(buffer->skb);
 		buffer->skb = NULL;
 		eth->tx_tail = (index + 1) % TX_COUNT;
 		eth->tx_pending--;
@@ -1425,24 +1428,34 @@ static int grx500_receive(struct grx500_eth *eth, int budget)
 static int grx500_poll(struct napi_struct *napi, int budget)
 {
 	struct grx500_eth *eth = container_of(napi, struct grx500_eth, napi);
+	struct sk_buff *done[TX_COUNT];
+	unsigned int count, i;
 	unsigned long flags;
 	bool pending, running;
 	int received;
 
 	spin_lock_irqsave(&eth->lock, flags);
 	grx500_capture_events(eth);
-	grx500_reap_tx(eth);
+	count = grx500_reap_tx(eth, done);
 	spin_unlock_irqrestore(&eth->lock, flags);
+	/* Detach under the ring lock, then let NAPI recycle the buffers
+	 * without running their destructors under the lock or queuing
+	 * every completion to the TX softirq.
+	 */
+	for (i = 0; i < count; i++)
+		napi_consume_skb(done[i], budget);
 	/* A zero budget permits only TX completion handling, never GRO/complete. */
 	if (!budget)
 		return 0;
 	received = grx500_receive(eth, budget);
 	spin_lock_irqsave(&eth->lock, flags);
 	grx500_capture_events(eth);
-	grx500_reap_tx(eth);
+	count = grx500_reap_tx(eth, done);
 	pending = grx500_rx_ready(eth) || grx500_tx_ready(eth);
 	running = eth->rx_running;
 	spin_unlock_irqrestore(&eth->lock, flags);
+	for (i = 0; i < count; i++)
+		napi_consume_skb(done[i], budget);
 	if (running && (received == budget || pending))
 		return budget;
 	/* GRO completion can enter the TX path; never hold eth->lock here. */
@@ -1620,7 +1633,7 @@ static void grx500_halt(struct net_device *netdev)
 	synchronize_net();
 	netif_carrier_off(netdev);
 	spin_lock_irqsave(&eth->lock, flags);
-	grx500_reap_tx(eth);
+	grx500_reap_tx(eth, NULL);
 	eth->stats.tx_dropped += eth->tx_pending;
 	for (i = 0; i < TX_COUNT; i++) {
 		struct grx500_tx_buffer *buffer = &eth->tx_buffer[i];
@@ -1689,7 +1702,7 @@ static netdev_tx_t grx500_transmit(struct sk_buff *skb, struct net_device *netde
 	unsigned int index, length, offset, mapped_length;
 
 	spin_lock_irqsave(&eth->lock, flags);
-	grx500_reap_tx(eth);
+	grx500_reap_tx(eth, NULL);
 	if (!eth->running || eth->tx_pending == TX_COUNT) {
 		netif_stop_queue(netdev);
 		spin_unlock_irqrestore(&eth->lock, flags);
