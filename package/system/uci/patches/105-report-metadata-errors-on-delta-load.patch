@@ -1,0 +1,23 @@
+Subject: [PATCH] uci: distinguish missing edits from failed metadata reads
+
+Only a missing file is optional during tolerant replay. Treating a failed
+stat as an absent delta lets a commit with other changes publish a partial
+result and truncate the edits it never read.
+
+--- a/util.c
++++ b/util.c
+@@ -294,9 +294,11 @@
+ 		}
+ 	}
+ 
+-	if (!write && ((stat(filename, &statbuf) < 0) ||
+-		((statbuf.st_mode & S_IFMT) != S_IFREG))) {
+-		UCI_THROW(ctx, UCI_ERR_NOTFOUND);
++	if (!write) {
++		if (stat(filename, &statbuf))
++			UCI_THROW(ctx, errno == ENOENT ? UCI_ERR_NOTFOUND : UCI_ERR_IO);
++		if (!S_ISREG(statbuf.st_mode))
++			UCI_THROW(ctx, UCI_ERR_IO);
+ 	}
+ 
+ retry:
