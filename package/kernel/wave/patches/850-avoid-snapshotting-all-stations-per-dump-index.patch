@@ -1,0 +1,128 @@
+Subject: [PATCH] wave: pin only the requested station during a station dump
+
+Each indexed lookup used to allocate a snapshot and take references to
+every station. Follow the same hash order under the database lock, taking
+one reference before collecting statistics outside the lock. A lookup
+failure must not terminate a station dump as though the list were empty.
+
+--- a/wireless/driver/shared/stadb.c
++++ b/wireless/driver/shared/stadb.c
+@@ -1650,32 +1650,49 @@
+   }
+ }
+ 
++/* cfg80211 asks for a single index per call. Follow the iterator's hash
++ * order under the database lock and pin only the requested station. */
++static sta_entry *
++_mtlk_stadb_get_sta_at (sta_db *stadb, uint32 idx)
++{
++  mtlk_hash_enum_t              e;
++  MTLK_HASH_ENTRY_T(ieee_addr) *h;
++  sta_entry                    *sta = NULL;
++
++  MTLK_ASSERT(stadb != NULL);
++
++  mtlk_osal_lock_acquire(&stadb->lock);
++  if (idx < stadb->hash_cnt) {
++    h = mtlk_hash_enum_first_ieee_addr(&stadb->hash, &e);
++    while (h && idx > 0) {
++      h = mtlk_hash_enum_next_ieee_addr(&stadb->hash, &e);
++      --idx;
++    }
++    if (h) {
++      sta = MTLK_CONTAINER_OF(h, sta_entry, hentry);
++      mtlk_sta_incref(sta); /* Reference by caller */
++    }
++  }
++  mtlk_osal_lock_release(&stadb->lock);
++
++  return sta;
++}
++
+ int __MTLK_IFUNC mtlk_stadb_get_sta_by_iter_id(sta_db *stadb, int iter_id, uint8 *mac, struct station_info* stinfo)
+ {
+-  int                   res = MTLK_ERR_PARAMS;
+-  const sta_entry       *sta;
+-  mtlk_stadb_iterator_t iter;
+-
+-  memset(mac, 0, ETH_ALEN);
+-  sta = mtlk_stadb_iterate_first(stadb, &iter);
+-  if (sta) {
+-    do {
+-      if (iter_id == 0) {
+-        ieee_addr_get(mac, mtlk_sta_get_addr(sta));
+-
+-        if (stinfo)
+-          mtlk_sta_fill_station_info(sta, stinfo);
+-
+-        res = MTLK_ERR_OK;
+-        break;
+-      }
+-      sta = mtlk_stadb_iterate_next(&iter);
+-      iter_id--;
+-    } while (sta);
+-    mtlk_stadb_iterate_done(&iter);
++  sta_entry *sta = _mtlk_stadb_get_sta_at(stadb, iter_id);
++
++  if (!sta) {
++    memset(mac, 0, ETH_ALEN);
++    return MTLK_ERR_NO_ENTRY;
+   }
+ 
+-  return res;
++  ieee_addr_get(mac, mtlk_sta_get_addr(sta));
++  if (stinfo)
++    mtlk_sta_fill_station_info(sta, stinfo);
++  mtlk_sta_decref(sta);
++
++  return MTLK_ERR_OK;
+ }
+ 
+ BOOL __MTLK_IFUNC
+@@ -1700,21 +1717,7 @@
+ sta_entry * __MTLK_IFUNC
+ mtlk_stadb_get_first_sta (sta_db *stadb)
+ {
+-  mtlk_hash_enum_t              e;
+-  MTLK_HASH_ENTRY_T(ieee_addr) *h;
+-  sta_entry                  *sta = NULL;
+-
+-  MTLK_ASSERT(stadb != NULL);
+-
+-  mtlk_osal_lock_acquire(&stadb->lock);
+-  h = mtlk_hash_enum_first_ieee_addr(&stadb->hash, &e);
+-  if (h) {
+-    sta = MTLK_CONTAINER_OF(h, sta_entry, hentry);
+-    mtlk_sta_incref(sta); /* Reference by caller */
+-  }
+-  mtlk_osal_lock_release(&stadb->lock);
+-
+-  return sta;
++  return _mtlk_stadb_get_sta_at(stadb, 0);
+ }
+ 
+ /******************************************************************************************
+--- a/wireless/driver/linux/wave_radio.c
++++ b/wireless/driver/linux/wave_radio.c
+@@ -4056,14 +4056,15 @@
+   res = _mtlk_df_user_invoke_core(mtlk_df_user_get_df(df_user), WAVE_CORE_REQ_GET_STADB_STA_BY_ITER_ID, &clpb, &info_data, sizeof(info_data));
+   res = _mtlk_df_user_process_core_retval(res, clpb, WAVE_CORE_REQ_GET_STADB_STA_BY_ITER_ID, TRUE);
+ 
+-  if (res == MTLK_ERR_OK && !is_zero_ether_addr(info_data.mac)) {
+-    ILOG2_DY("idx = %d, MAC = %Y", idx, mac);
++  /* Only a successful lookup with an empty MAC ends the dump. Returning
++   * -ENOENT for a failed core request would publish a partial list. */
++  if (res != MTLK_ERR_OK)
+     return _mtlk_df_mtlk_to_linux_error_code(res);
+-  }
+-  else {
+-    ILOG2_D("idx = %d, not found.", idx);
++  if (is_zero_ether_addr(mac))
+     return -ENOENT;
+-  }
++
++  ILOG2_DY("idx = %d, MAC = %Y", idx, mac);
++  return 0;
+ }
+ 
+ int wave_radio_eapol_send(
