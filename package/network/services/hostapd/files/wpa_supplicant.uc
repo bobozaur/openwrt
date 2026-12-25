@@ -540,20 +540,51 @@ function phy_dev_open(phy_name)
 	return phy_open(phy.name, phy.radio);
 }
 
-function start_pending(phy_name)
+function cancel_start(phy)
+{
+	phy.start_timer?.cancel();
+	delete phy.start_timer;
+}
+
+function start_pending(phy_name, attempt, delay)
 {
 	let phy = wpas.data.config[phy_name];
-	if (!phy || !phy.data || phy.transition?.phase == 'paused')
+	if (!phy || !phy.data)
 		return;
 
-	let phydev = phy_dev_open(phy_name);
-	if (!phydev) {
-		wpas.printf(`Could not open phy ${phy_name}`);
+	cancel_start(phy);
+	if (phy.transition?.phase == 'paused')
+		return;
+
+	let generation = phy.generation;
+	if (delay) {
+		let timer;
+		timer = phy.start_timer = uloop.timer(delay, () => {
+			if (wpas.data.config[phy_name] != phy || phy.generation != generation ||
+			    phy.start_timer != timer)
+				return;
+			delete phy.start_timer;
+			start_pending(phy_name, attempt);
+		});
 		return;
 	}
 
-	for (let ifname in phy.data)
-		iface_start(phydev, phy.data[ifname]);
+	// A radio can still be releasing an old VIF when the deferred start
+	// runs. Keep live siblings up while retrying the pending interfaces.
+	let phydev = phy_dev_open(phy_name);
+	let failed = !phydev;
+	if (phydev)
+		for (let ifname in phy.data)
+			if (!iface_start(phydev, phy.data[ifname]))
+				failed = true;
+
+	if (!failed || wpas.data.config[phy_name] != phy || phy.generation != generation)
+		return;
+	attempt ??= 0;
+	if (attempt < 4)
+		start_pending(phy_name, attempt + 1, 250 << attempt);
+	else
+		wpas.printf(`Failed to start pending interfaces on ${phy_name} after retries`);
 }
 
 function phy_name(phy, radio)
@@ -943,6 +974,7 @@ function set_config(config_name, phy_name, radio, num_global_macaddr, macaddr_ba
 	}
 
 	phy.radio = radio;
+	cancel_start(phy);
 	phy_transition_finish(phy, false);
 	let previous_generation = phy.generation;
 	phy.generation = ++wpas.data.config_generation;
@@ -1180,6 +1212,7 @@ let main_obj = {
 				}
 				let previous_freqs = transition?.freq_list;
 				// Transfer only the same native paused resources, without UP.
+				cancel_start(phy);
 				phy_transition_finish(phy, false);
 				transition = phy.transition = {
 					token: req.args.token, owner: req.args.owner,
@@ -1276,6 +1309,7 @@ let main_obj = {
 
 			let radio_mask = phy.radio != null ? (1 << phy.radio) : 0;
 			if (req.args.stop) {
+				cancel_start(phy);
 				for (let ifname in phy.data)
 					iface_stop(phy.data[ifname]);
 				for (let name, data in wpas.data.mld) {
@@ -1423,14 +1457,8 @@ let main_obj = {
 			    !set_config(phy, req.args.phy, req.args.radio, req.args.num_global_macaddr, req.args.macaddr_base, req.args.config, req.args.ap_phy))
 				return libubus.STATUS_UNKNOWN_ERROR;
 
-			if (!req.args.defer) {
-				let owner = wpas.data.config[phy];
-				let generation = owner?.generation;
-				uloop.timer(100, () => {
-					if (wpas.data.config[phy] == owner && owner?.generation == generation)
-						start_pending(phy);
-				});
-			}
+			if (!req.args.defer)
+				start_pending(phy, 0, 100);
 
 			return {
 				pid: wpas.getpid()
