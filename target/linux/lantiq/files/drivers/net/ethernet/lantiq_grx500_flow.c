@@ -29,6 +29,7 @@
 #include <net/fib_notifier.h>
 #include <net/flow_offload.h>
 #include <net/ip.h>
+#include <net/ip6_route.h>
 #include <net/ipv6.h>
 #include <net/netevent.h>
 #include <net/neighbour.h>
@@ -1101,8 +1102,16 @@ static int gf_parse(struct grx500_flow *f, struct flow_cls_offload *cls,
 	}
 	if (cls->dst) {
 		struct neighbour *neigh;
+		unsigned int mtu;
 		const void *daddr = entry->ipv6 ? (const void *)&entry->after.dst6 :
 						  (const void *)&entry->after.dst;
+
+		/* Match the route limit checked by nf_flow_route_valid(), including
+		 * forwarding-specific metrics below the Ethernet device MTU.
+		 */
+		mtu = entry->ipv6 ? ip6_dst_mtu_maybe_forward(cls->dst, true) :
+				    ip_dst_mtu_maybe_forward(cls->dst, true);
+		path->mtu = min_t(unsigned int, path->mtu, mtu);
 
 		/* dst_neigh_lookup resolves the route's real next hop, including
 		 * gateways. Keep only its immutable identity after this call.
@@ -1128,9 +1137,16 @@ static int gf_parse(struct grx500_flow *f, struct flow_cls_offload *cls,
 
 static void gf_fault(struct grx500_flow *f, int error)
 {
-	f->faulted = true;
 	atomic64_inc(&f->table_failures);
+	if (f->faulted)
+		return;
+	f->faulted = true;
 	atomic_inc(&f->epoch);
+	/* A closed return gate also drops hits on unrelated live sessions.
+	 * Retire them once, without requeuing on persistent MMIO errors.
+	 */
+	if (!READ_ONCE(f->stopping))
+		schedule_work(&f->invalidate_work);
 	dev_err_ratelimited(f->dev,
 		"PAE table transaction failed (%d); admission stopped, late returns discarded\n",
 		error);
@@ -1287,6 +1303,14 @@ static bool gf_domain_affected(struct grx500_flow_domain *domain,
 		netdev_master_upper_dev_get_rcu(dev) == domain->dev;
 }
 
+static bool gf_domain_current(struct grx500_flow *f, struct grx500_flow_domain *domain)
+{
+	struct net_device *logical = gf_logical(f, domain->dev);
+
+	return logical && gf_ingress_ports(f, domain->dev) == domain->ports &&
+		ether_addr_equal(logical->dev_addr, domain->mac);
+}
+
 static int gf_netdev_event(struct notifier_block *nb, unsigned long event, void *data)
 {
 	struct grx500_flow *f = container_of(nb, struct grx500_flow, netdev_nb);
@@ -1340,22 +1364,31 @@ static int gf_netdev_event(struct notifier_block *nb, unsigned long event, void 
 			relevant = true;
 	}
 	rcu_read_unlock();
-	mutex_unlock(&f->lock);
-	if (!relevant)
+	if (!relevant) {
+		mutex_unlock(&f->lock);
 		return NOTIFY_DONE;
-	grx500_flow_invalidate(f);
+	}
+
+	/* Exclude new publishers until both sessions and classifiers agree.
+	 * Advancing the epoch after unlocking would strand newly admitted hits.
+	 */
+	atomic_inc(&f->epoch);
+	gf_invalidate_locked(f, false);
 	if (event == NETDEV_CHANGEUPPER || event == NETDEV_CHANGEADDR ||
 	    event == NETDEV_UNREGISTER || event == NETDEV_CHANGE) {
-		atomic_inc(&f->epoch);
-		mutex_lock(&f->lock);
 		for (i = 0; i < GF_DOMAINS; i++) {
 			struct grx500_flow_domain *domain = &f->domains[i];
 			bool affected;
 
 			rcu_read_lock();
 			affected = gf_domain_affected(domain, dev, upper);
-			if (affected && event == NETDEV_CHANGE)
-				affected = gf_ingress_ports(f, domain->dev) != domain->ports;
+			/* A WLAN joining an existing bridge need not spend a new
+			 * extension for unchanged wired ports. Always retire an
+			 * unregistering identity or a port changing its own master.
+			 */
+			if (affected && !(domain->dev == dev &&
+					  (event == NETDEV_UNREGISTER || event == NETDEV_CHANGEUPPER)))
+				affected = !gf_domain_current(f, domain);
 			rcu_read_unlock();
 			if (!affected)
 				continue;
@@ -1365,8 +1398,9 @@ static int gf_netdev_event(struct notifier_block *nb, unsigned long event, void 
 			dev_put(domain->dev);
 			domain->dev = NULL;
 		}
-		mutex_unlock(&f->lock);
 	}
+	mutex_unlock(&f->lock);
+	synchronize_net();
 	return NOTIFY_DONE;
 }
 

@@ -1621,7 +1621,9 @@ static int grx500_stop(struct net_device *netdev)
 
 	if (READ_ONCE(eth->running))
 		grx500_halt(netdev);
-	cancel_work_sync(&eth->reset_work);
+	/* A failed watchdog restart closes the device from this worker. */
+	if (current_work() != &eth->reset_work)
+		cancel_work_sync(&eth->reset_work);
 	return 0;
 }
 
@@ -1639,8 +1641,10 @@ static void grx500_reset_work(struct work_struct *work)
 		netdev_warn(eth->netdev, "TX timeout; restarting the DMA rings\n");
 		grx500_halt(eth->netdev);
 		ret = grx500_open(eth->netdev);
-		if (ret)
+		if (ret) {
 			netdev_err(eth->netdev, "DMA restart failed: %d\n", ret);
+			dev_close(eth->netdev);
+		}
 	}
 	rtnl_unlock();
 }
