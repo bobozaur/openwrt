@@ -82,8 +82,9 @@ struct grx500_flow_tuple {
  */
 struct grx500_flow_path {
 	struct rcu_head rcu;
+	struct list_head list;
 	struct net_device *ingress, *egress;
-	u8 ingress_mac[ETH_ALEN];
+	u8 ingress_mac[ETH_ALEN], dest_mac[ETH_ALEN];
 	u16 neigh_family;
 	union {
 		__be32 v4;
@@ -142,7 +143,7 @@ struct grx500_flow {
 	/* RTNL / DSA pce_lock -> lock. The flow worker never acquires RTNL. */
 	struct mutex lock;
 	struct rhashtable cookies;
-	struct list_head entries, blocks;
+	struct list_head entries, blocks, paths;
 	struct grx500_flow_entry __rcu *slots[GF_SESSIONS];
 	u32 generations[GF_SESSIONS];
 	DECLARE_BITMAP(resources, GF_RESOURCES);
@@ -805,14 +806,13 @@ static u16 gf_ports(struct grx500_flow *f, struct net_device *dev)
 	return ports;
 }
 
-static bool gf_ingress_port(struct grx500_flow *f, struct net_device *dev)
+static bool gf_ingress_port(struct grx500_flow *f, struct net_device *dev, int port)
 {
 	struct net_device *bridge;
 	const unsigned long unsupported = BR_HAIRPIN_MODE | BR_ISOLATED |
 					 BR_PORT_LOCKED | BR_PORT_MAB;
-	int port = gf_port(f, dev);
 
-	if (port < 0 || !netif_running(dev) || !netif_carrier_ok(dev))
+	if (!netif_running(dev) || !netif_carrier_ok(dev))
 		return false;
 	if (port != 15 && READ_ONCE(f->software_ingress))
 		return false;
@@ -824,7 +824,7 @@ static bool gf_ingress_port(struct grx500_flow *f, struct net_device *dev)
 		!br_port_flag_is_set(dev, unsupported);
 }
 
-static u16 gf_ingress_ports(struct grx500_flow *f, struct net_device *dev)
+static u16 gf_ingress_ports(struct grx500_flow *f, struct net_device *dev, u16 mask)
 {
 	struct net_device *lower;
 	struct list_head *iter;
@@ -833,15 +833,20 @@ static u16 gf_ingress_ports(struct grx500_flow *f, struct net_device *dev)
 
 	if (!netif_is_bridge_master(dev)) {
 		port = gf_port(f, dev);
-		return port >= 0 && gf_ingress_port(f, dev) ? BIT(port) : 0;
+		return port >= 0 && (mask & BIT(port)) && gf_ingress_port(f, dev, port) ?
+			BIT(port) : 0;
 	}
 	if (br_vlan_enabled(dev) || br_mst_enabled(dev))
 		return 0;
 	iter = &dev->adj_list.lower;
 	while ((lower = netdev_next_lower_dev_rcu(dev, &iter))) {
 		port = gf_port(f, lower);
-		if (port >= 0 && gf_ingress_port(f, lower))
+		if (port < 0 || !(mask & BIT(port)))
+			continue;
+		if (gf_ingress_port(f, lower, port))
 			ports |= BIT(port);
+		if (mask == BIT(port))
+			break;
 	}
 	return ports;
 }
@@ -1079,7 +1084,7 @@ static int gf_parse(struct grx500_flow *f, struct flow_cls_offload *cls,
 		/* META authorizes exactly this input. Resolving its L3 bridge
 		 * must not broaden a DSA user-port match to every bridge member.
 		 */
-		path->source_ports = gf_ingress_ports(f, input);
+		path->source_ports = gf_ingress_ports(f, input, U16_MAX);
 		logical = gf_logical(f, input);
 		output = gf_logical(f, output);
 		if (logical && output && logical != output && netif_running(input) && netif_running(output)) {
@@ -1087,6 +1092,7 @@ static int gf_parse(struct grx500_flow *f, struct flow_cls_offload *cls,
 				path->ingress = input;
 				path->egress = output;
 				ether_addr_copy(path->ingress_mac, logical->dev_addr);
+				ether_addr_copy(path->dest_mac, entry->dest_mac);
 				dev_hold(input);
 				dev_hold(output);
 				path->mtu = min_t(unsigned int, READ_ONCE(output->mtu), ETH_DATA_LEN);
@@ -1161,7 +1167,8 @@ static int gf_retire(struct grx500_flow *f, struct grx500_flow_entry *entry)
 	if (rcu_access_pointer(f->slots[entry->slot]) == entry)
 		RCU_INIT_POINTER(f->slots[entry->slot], NULL);
 	if (path) {
-		/* Snapshot after both lookup owners detach, before later reuse. */
+		list_del_rcu(&path->list);
+		/* Snapshot after all lookup owners detach, before later reuse. */
 		entry->retire_state = get_state_synchronize_rcu();
 		call_rcu(&path->rcu, gf_path_free);
 	}
@@ -1241,9 +1248,7 @@ static int gf_netevent(struct notifier_block *nb, unsigned long event, void *dat
 {
 	struct grx500_flow *f = container_of(nb, struct grx500_flow, netevent_nb);
 	struct neighbour *neigh = data;
-	struct grx500_flow_entry *entry;
 	struct grx500_flow_path *path;
-	unsigned int i;
 	u8 ha[MAX_ADDR_LEN], nud_state;
 
 	if (event != NETEVENT_NEIGH_UPDATE)
@@ -1254,28 +1259,30 @@ static int gf_netevent(struct notifier_block *nb, unsigned long event, void *dat
 	 */
 	if (gf_ports(f, neigh->dev)) {
 		atomic_inc(&f->admission_seq);
-		/* Paired with the staged-slot publisher before its sequence check. */
+		/* Paired with path publication before its sequence check. */
 		smp_mb__after_atomic();
 	}
+	/* Only staged and active paths can reference this neighbour. Retired
+	 * cookies may linger for statistics and the hash table is sparse.
+	 */
+	if (list_empty(&f->paths))
+		goto out;
 	nud_state = READ_ONCE(neigh->nud_state);
 	neigh_ha_snapshot(ha, neigh, neigh->dev);
-	for (i = 0; i < GF_SESSIONS; i++) {
-		entry = rcu_dereference(f->slots[i]);
-		if (!entry)
-			continue;
-		path = rcu_dereference(entry->path);
-		if (path && path->egress == neigh->dev &&
+	list_for_each_entry_rcu(path, &f->paths, list) {
+		if (path->egress == neigh->dev &&
 		    (!path->neigh_family ||
 		     (path->neigh_family == neigh->tbl->family &&
 		      !memcmp(&path->neigh_key, neigh->primary_key,
 			      path->neigh_family == AF_INET6 ?
 			      sizeof(struct in6_addr) : sizeof(__be32)))) &&
 		    (!(nud_state & NUD_VALID) ||
-		     !ether_addr_equal(entry->dest_mac, ha))) {
+		     !ether_addr_equal(path->dest_mac, ha))) {
 			gf_invalidate_async(f);
 			break;
 		}
 	}
+out:
 	rcu_read_unlock();
 	return NOTIFY_DONE;
 }
@@ -1307,7 +1314,7 @@ static bool gf_domain_current(struct grx500_flow *f, struct grx500_flow_domain *
 {
 	struct net_device *logical = gf_logical(f, domain->dev);
 
-	return logical && gf_ingress_ports(f, domain->dev) == domain->ports &&
+	return logical && gf_ingress_ports(f, domain->dev, U16_MAX) == domain->ports &&
 		ether_addr_equal(logical->dev_addr, domain->mac);
 }
 
@@ -1560,6 +1567,7 @@ static int gf_replace(struct grx500_flow *f, struct grx500_flow_binding *binding
 	}
 	/* Host return owner is ready before hardware validity is published. */
 	rcu_assign_pointer(f->slots[slot], entry);
+	list_add_rcu(&path->list, &f->paths);
 	/* A notifier either sees this staged path or this admission observes its
 	 * sequence change before hardware validity can expose a stale action.
 	 */
@@ -1882,7 +1890,7 @@ bool grx500_flow_receive(struct grx500_flow *f, struct napi_struct *napi,
 	if (!path || READ_ONCE(entry->binding->detached) ||
 	    path->epoch != atomic_read(&f->epoch) ||
 	    !(path->source_ports & BIT(source)) ||
-	    !(gf_ingress_ports(f, path->ingress) & BIT(source)) ||
+	    !gf_ingress_ports(f, path->ingress, BIT(source)) ||
 	    !netif_running(path->ingress) || !netif_running(path->egress))
 		goto stale;
 	if (entry->ipv6 != ipv6 || entry->protocol != protocol ||
@@ -1971,6 +1979,7 @@ struct grx500_flow *grx500_flow_create(struct device *dev, void __iomem *gsw,
 	u64_stats_init(&f->return_sync);
 	INIT_LIST_HEAD(&f->entries);
 	INIT_LIST_HEAD(&f->blocks);
+	INIT_LIST_HEAD(&f->paths);
 	INIT_WORK(&f->invalidate_work, gf_invalidate_work);
 	f->next_extension = 4;
 	atomic_set(&f->epoch, 1);
