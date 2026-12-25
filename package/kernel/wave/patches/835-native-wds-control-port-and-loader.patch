@@ -278,7 +278,7 @@ diff --git a/wireless/driver/shared/hw_mmb.c b/wireless/driver/shared/hw_mmb.c
 +      return res;
 +  }
 +
-+  ILOG0_V("Applied NETGEAR WDS AP correction 31bdd3e6");
++  ILOG0_V("Applied NETGEAR WDS AP and BlockAck corrections");
 +  return MTLK_ERR_OK;
 +}
 +
