@@ -276,6 +276,25 @@ led_blink() {
 	return "$ret"
 }
 
+led_restore_row() {
+	local path="/sys/class/leds/$1" trigger="$2" brightness="$3" color="$4"
+
+	# Zero brightness unbinds a trigger, so restore it first.
+	if [ "$brightness" = 0 ] && [ -e "$path/brightness" ]; then
+		echo 0 > "$path/brightness" || return $?
+	fi
+	if [ -e "$path/trigger" ]; then
+		echo "$trigger" > "$path/trigger" || return $?
+	fi
+	if [ "$brightness" != 0 ] && [ -e "$path/brightness" ]; then
+		echo "$brightness" > "$path/brightness" || return $?
+	fi
+	if [ -n "$color" ] && [ "$color" != - ] && [ -e "$path/multi_intensity" ]; then
+		echo "$color" | tr ':' ' ' > "$path/multi_intensity" || return $?
+	fi
+	return 0
+}
+
 led_start() {
 	local led_start_ret=0 ret
 	if [ "$ACTION" = add ] && [ -n "$1" ] && [ "$DEVICENAME" = "$1" ] && [ -s /var/run/led.state ]; then
@@ -311,22 +330,9 @@ led_start() {
 				elif [ "$ACTION" = add ] && [ "$DEVICENAME" = "$led" ]; then
 					continue
 				fi
-				# Zero brightness unbinds a trigger, so restore it first.
-				if [ "$brightness" = 0 ] && [ -e "/sys/class/leds/$led/brightness" ]; then
-					echo 0 > "/sys/class/leds/$led/brightness" || return $?
-				fi
-				if [ -e "/sys/class/leds/$led/trigger" ]; then
-					echo "$trigger" > "/sys/class/leds/$led/trigger" || return $?
-				fi
-
-				if [ "$brightness" != 0 ] && [ -e "/sys/class/leds/$led/brightness" ]; then
-					echo "$brightness" > "/sys/class/leds/$led/brightness" || return $?
-				fi
-
-				if [ -n "$color" ] && [ "$color" != - ] && [ -e "/sys/class/leds/$led/multi_intensity" ]; then
-					echo "$color" | sed 's/:/\ /g' > \
-						"/sys/class/leds/$led/multi_intensity" || return $?
-				fi
+				# A trigger can disappear while its GPIO LED remains. Retire
+				# the stale row and still apply the other LEDs' configuration.
+				led_restore_row "$led" "$trigger" "$brightness" "$color" || led_start_ret=$?
 			done < /var/run/led.state
 			if [ "$1" ]; then
 				awk -v led="$1" '$1 != led' /var/run/led.state > /var/run/led.state.new || return $?
