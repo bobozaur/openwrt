@@ -9,7 +9,8 @@ ubus requests have no matching release and remain independent.
 Follow prefix changes and route expiry. Borrow existing main-table host
 routes, including a route that replaces the exception before cleanup.
 IPv4 uses a preferred source, while IPv6 can match a source prefix. Use
-the effective IPv6 priority on removal to avoid a wildcard deletion.
+the effective IPv6 priority when selecting a gateway and when removing
+the route to avoid a wildcard deletion.
 
 Separate lookup from acquisition so retained availability watches can
 observe WAN recovery without installing routes for a stopped protocol.
@@ -51,7 +52,21 @@ observe WAN recovery without installing routes for a stopped protocol.
  			continue;
  
  		if (v6 != ((addr->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
-@@ -294,21 +289,19 @@
+@@ -287,6 +282,13 @@
+ 	return false;
+ }
+ 
++static int
++interface_host_metric(const struct device_route *path, bool v6)
++{
++	/* Metric zero on IPv6 means 1024 on add and a wildcard on delete. */
++	return v6 && !path->metric ? IP6_RT_PRIO_USER : path->metric;
++}
++
+ static void
+ __find_ip_route_target(struct interface_ip_settings *ip, union if_addr *a,
+ 		       bool v6, struct device_route **res)
+@@ -294,21 +296,20 @@
  	struct device_route *route;
  
  	vlist_for_each_element(&ip->route, route, node) {
@@ -60,7 +75,8 @@ observe WAN recovery without installing routes for a stopped protocol.
 +		 * metric includes any value inherited from the interface. */
 +		if (*res && route->mask < (*res)->mask)
 +			break;
-+		if (*res && route->mask == (*res)->mask && route->metric >= (*res)->metric)
++		if (*res && route->mask == (*res)->mask &&
++		    interface_host_metric(route, v6) >= interface_host_metric(*res, v6))
  			continue;
 -
 -		if (v6 != ((route->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
@@ -81,7 +97,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  			*res = route;
  	}
  }
-@@ -328,41 +321,133 @@
+@@ -328,41 +329,126 @@
  	__find_ip_route_target(&iface->config_ip, a, v6, route);
  }
  
@@ -114,13 +130,6 @@ observe WAN recovery without installing routes for a stopped protocol.
 +		(!(path->flags & (DEVROUTE_TABLE | DEVROUTE_SRCTABLE)) ||
 +		 path->table == RT_TABLE_MAIN) &&
 +		(!(path->flags & DEVROUTE_TYPE) || path->type == RTN_UNICAST);
-+}
-+
-+static int
-+interface_host_metric(const struct device_route *path, bool v6)
-+{
-+	/* Metric zero on IPv6 means 1024 on add and a wildcard on delete. */
-+	return v6 && !path->metric ? IP6_RT_PRIO_USER : path->metric;
 +}
 +
 +static struct host_route *
@@ -234,7 +243,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  
  			/* do not stop at the first route, let the lookup compare
  			 * masks to find the best match */
-@@ -370,28 +455,35 @@
+@@ -370,28 +456,35 @@
  		}
  	}
  
@@ -287,7 +296,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  	return iface;
  }
  
-@@ -967,6 +1059,28 @@
+@@ -967,6 +1060,28 @@
  	}
  }
  
@@ -316,7 +325,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  static void
  __interface_update_route(struct interface_ip_settings *ip,
  			 struct vlist_node *node_new,
-@@ -987,13 +1101,17 @@
+@@ -987,13 +1102,17 @@
  
  	if (node_old && node_new)
  		keep = !memcmp(&route_old->nexthop, &route_new->nexthop, sizeof(route_old->nexthop)) &&
@@ -336,7 +345,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  
  		free(route_old);
  	}
-@@ -1016,9 +1134,16 @@
+@@ -1016,9 +1135,16 @@
  			     struct vlist_node *node_old)
  {
  	struct interface_ip_settings *ip;
@@ -353,7 +362,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  }
  
  static void
-@@ -1026,9 +1151,20 @@
+@@ -1026,9 +1152,20 @@
  			     struct vlist_node *node_new,
  			     struct vlist_node *node_old)
  {
@@ -376,7 +385,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  	__interface_update_route(&iface->proto_ip, node_new, node_old);
  }
  
-@@ -1937,10 +2073,12 @@
+@@ -1937,10 +2074,12 @@
  	if (enabled) {
  		interface_set_route_info(ip->iface, route);
  
@@ -393,7 +402,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  }
  
  void interface_ip_set_enabled(struct interface_ip_settings *ip, bool enabled)
-@@ -2032,9 +2170,13 @@
+@@ -2032,9 +2171,13 @@
  
  	vlist_for_each_element(&ip->route, route, node)
  		interface_ip_set_route_enabled(ip, route, enabled);
@@ -410,7 +419,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  
  	vlist_for_each_element(&ip->neighbor, neighbor, node) {
  		bool active = interface_ip_enabled(ip, neighbor->flags);
-@@ -2090,6 +2232,8 @@
+@@ -2090,6 +2233,8 @@
  			vlist_delete(&ip->route, &route->node);
  }
  
@@ -419,7 +428,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  void
  interface_ip_update_ipv6(struct interface *iface)
  {
-@@ -2097,6 +2241,7 @@
+@@ -2097,6 +2242,7 @@
  	interface_ip_invalidate_external_v6(&iface->proto_ip);
  	interface_ip_set_enabled(&iface->config_ip, iface->config_ip.enabled);
  	interface_ip_set_enabled(&iface->proto_ip, iface->proto_ip.enabled);
@@ -427,7 +436,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  }
  
  void
-@@ -2113,47 +2258,43 @@
+@@ -2113,47 +2259,43 @@
  }
  
  static void
@@ -500,7 +509,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  	}
  }
  
-@@ -2167,8 +2308,7 @@
+@@ -2167,8 +2309,7 @@
  	vlist_flush(&ip->prefix);
  	vlist_flush(&ip->neighbor);
  
@@ -510,7 +519,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  
  	interface_write_resolv_conf(ip->iface->jail);
  }
-@@ -2204,7 +2344,7 @@
+@@ -2204,7 +2345,7 @@
  {
  	__interface_ip_init(&iface->proto_ip, iface);
  	__interface_ip_init(&iface->config_ip, iface);
@@ -519,7 +528,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  }
  
  static void
-@@ -2219,10 +2359,13 @@
+@@ -2219,10 +2360,13 @@
  		struct device_addr *addr, *addrp;
  		struct device_route *route, *routep;
  		struct device_prefix *pref, *prefp;
@@ -534,7 +543,7 @@ observe WAN recovery without installing routes for a stopped protocol.
  
  		vlist_for_each_element_safe(&iface->proto_ip.route, route, node, routep)
  			if (route->valid_until && route->valid_until < now)
-@@ -2232,9 +2375,9 @@
+@@ -2232,9 +2376,9 @@
  			if (route->valid_until && route->valid_until < now)
  				vlist_delete(&iface->config_ip.route, &route->node);
  

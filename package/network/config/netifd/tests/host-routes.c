@@ -218,6 +218,33 @@ static void stopped(bool v6, const char *endpoint)
 	vlist_flush_all(&wan.proto_ip.route);
 }
 
+static void priority(bool v6, const char *endpoint, int metric)
+{
+	struct proto_ext_state state = {};
+	struct device_route *other, *host;
+	int implicit = v6 ? IP6_RT_PRIO_USER : 0;
+
+	init_state(&state);
+	add_route(v6, NULL);
+	other = make_route(v6, NULL);
+	other->flags |= DEVROUTE_METRIC;
+	other->metric = metric;
+	vlist_add(&wan.proto_ip.route, &other->node, other);
+
+	add_peer(&state, endpoint);
+	host = avl_first_element(&wan.host_routes.avl, host, node.avl);
+	assert(host && host->metric == (metric < implicit ? metric : implicit));
+	vlist_delete(&wan.proto_ip.route, &other->node);
+	interface_host_routes_refresh(&wan, 0);
+	assert(wan.host_routes.avl.count == 1);
+	host = avl_first_element(&wan.host_routes.avl, host, node.avl);
+	assert(host && host->metric == implicit);
+	proto_ext_clear_host_dep(&state);
+	interface_ip_valid_until_handler(&valid_until_timeout);
+	assert(!installed && !wan.host_routes.avl.count);
+	vlist_flush_all(&wan.proto_ip.route);
+}
+
 static void connected(bool v6, const char *endpoint, const char *local)
 {
 	struct proto_ext_state state = {};
@@ -288,6 +315,9 @@ int main(void)
 	takeover(true, "2001:db8::1", true);
 	stopped(false, "192.0.2.1");
 	stopped(true, "2001:db8::1");
+	priority(false, "192.0.2.1", 10);
+	priority(true, "2001:db8::1", 10);
+	priority(true, "2001:db8::1", 2048);
 	connected(false, "192.0.2.200", "192.0.2.2");
 	connected(true, "2001:db8::8000:0:0:1", "2001:db8::2");
 	return 0;
