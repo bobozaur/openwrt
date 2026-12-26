@@ -30,18 +30,16 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  /etc/init.d/firewall enabled || exit 0
 --- /dev/null
 +++ b/root/usr/share/firewall4/templates/port-trigger.uc
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,26 @@
 +{% for (let trigger in filter(fw4.port_triggers(), t => length(t.devices))): %}
 +{%  for (let source in filter(trigger.src.zone.match_rules, r => r.family != 6)): %}
-+{%   for (let dest in filter(trigger.dest.zone.match_rules, r => r.family != 6)): %}
++{%   for (let dest in trigger.dest_rules): %}
 +{%    if (mode == 'offload'): %}
-+{%     for (let kind in ['trigger']): %}
-+{%      for (let proto in trigger[`${kind}_proto`]): %}
-+{%       for (let reverse in [false, true]): %}
++{%     for (let proto in trigger.trigger_proto): %}
++{%      for (let reverse in [false, true]): %}
 +		meta nfproto ipv4 {%+ include('zone-match.uc', { fw4, rule: reverse ? dest : source, egress: false }) -%}
 +{%+ include('zone-match.uc', { fw4, rule: reverse ? source : dest, egress: true }) -%}
-+{{ reverse ? 'iifname' : 'oifname' }} {{ fw4.set(trigger.devices) }} meta l4proto {{ proto.name }} th {{ (reverse == (kind == 'trigger')) ? 'sport' : 'dport' }} {{ fw4.port(trigger[`${kind}_port`]) }} return comment {{ fw4.quote(`!fw4: Keep port trigger ${trigger.name} in software`, true) }}
-+{%       endfor %}
++meta l4proto {{ proto.name }} th {{ reverse ? 'sport' : 'dport' }} {{ fw4.port(trigger.trigger_port) }} return comment {{ fw4.quote(`!fw4: Keep port trigger ${trigger.name} in software`, true) }}
 +{%      endfor %}
 +{%     endfor %}
 +{%    else %}
@@ -49,7 +47,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +{%      for (let refresh in [true, false]): %}
 +		meta nfproto ipv4 {%+ include('zone-match.uc', { fw4, rule: source, egress: false }) -%}
 +{%+ include('zone-match.uc', { fw4, rule: dest, egress: true }) -%}
-+oifname {{ fw4.set(trigger.devices) }} ct direction original meta l4proto {{ proto.name }} th dport {{ fw4.port(trigger.trigger_port) }} {%+
++ct direction original meta l4proto {{ proto.name }} th dport {{ fw4.port(trigger.trigger_port) }} {%+
 + if (refresh): -%}
 +((meta mark & 0 | {{ trigger.id }}) . oifname map @port_trigger_owners) ^ (ip saddr) == 0.0.0.0 {%+ endif -%}
 +{{ refresh ? 'update' : 'add' }} @port_trigger_owners { {{ trigger.id }} . oifname timeout {{ trigger.timeout }}s : ip saddr } counter comment {{ fw4.quote(`!fw4: ${refresh ? 'Refresh' : 'Claim'} port trigger ${trigger.name}`, true) }}
@@ -61,7 +59,12 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +{% endfor %}
 --- a/root/usr/share/firewall4/templates/ruleset.uc
 +++ b/root/usr/share/firewall4/templates/ruleset.uc
-@@ -7,6 +7,15 @@
+@@ -3,10 +3,20 @@
+ 	let available_helpers = filter(fw4.helpers(), h => h.available);
+ 	let defined_ipsets = fw4.ipsets();
+ 	let zones_with_limits = filter(fw4.zones(), z => z.log_limit);
++	let reservations = fw4.trigger_reservations();
+ -%}
  
  table inet fw4
  flush table inet fw4
@@ -71,13 +74,13 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +flush map inet fw4 port_trigger_owners
 +add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
 +flush set inet fw4 port_trigger_ports
-+{% if (length(fw4.trigger_reservations())): %}
-+add element inet fw4 port_trigger_ports { {{ join(', ', fw4.trigger_reservations()) }} }
++{% if (length(reservations)): %}
++add element inet fw4 port_trigger_ports { {{ join(', ', reservations) }} }
 +{% endif %}
  {% if (fw4.check_flowtable()): %}
  delete flowtable inet fw4 ft
  {% endif %}
-@@ -158,6 +167,7 @@
+@@ -158,6 +168,7 @@
  		meta nfproto ipv4 udp dport { 67, 68 } counter return comment "!fw4: Keep DHCPv4 destination in slow path"
  		meta nfproto ipv6 udp sport { 546, 547 } counter return comment "!fw4: Keep DHCPv6 source in slow path"
  		meta nfproto ipv6 udp dport { 546, 547 } counter return comment "!fw4: Keep DHCPv6 destination in slow path"
@@ -85,7 +88,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  		meta l4proto { tcp, udp } flow offload @ft;
  {% fw4.includes('chain-append', 'flow_offload') %}
  	}
-@@ -336,6 +346,11 @@
+@@ -336,6 +347,11 @@
  {%  if (zone.dflags.dnat): %}
  	chain dstnat_{{ zone.name }} {
  {%   fw4.includes('chain-prepend', `dstnat_${zone.name}`) %}
@@ -97,7 +100,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  {%   for (let redirect in fw4.redirects(`dstnat_${zone.name}`)): %}
  		{%+ include("redirect.uc", { fw4, zone, redirect }) %}
  {%   endfor %}
-@@ -444,6 +459,7 @@
+@@ -444,6 +460,7 @@
  {%  endif %}
  {% endfor %}
  {% fw4.includes('chain-append', 'mangle_postrouting') %}
@@ -116,33 +119,39 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  
  		//
  		// Build list of snats
-@@ -1822,6 +1824,96 @@
- 
- 	redirects: function(chain) {
+@@ -1824,6 +1826,106 @@
  		return filter(this.state.redirects, r => (r.chain == chain));
-+	},
-+
+ 	},
+ 
 +	port_triggers: function(zone) {
 +		return filter(this.state.port_triggers, t => (!zone || t.dest.zone.name == zone));
 +	},
 +
-+	trigger_devices: function(zone) {
++	trigger_zone: function(zone) {
++		let zones = this.state.trigger_zones ||= {};
++		if (zones[zone.name])
++			return zones[zone.name];
++
++		// Resolve each destination rule against the same snapshot used
++		// for reservations. Preserve its subnet and family constraints.
++		let names = this.state.trigger_ifnames ||= fs.lsdir('/sys/class/net') || [];
 +		let matches = (dev, pattern) =>
 +			(substr(pattern, -1) == '*') ? index(dev, substr(pattern, 0, length(pattern) - 1)) == 0 : dev == pattern;
-+		let devices = [];
++		let devices = [], rules = [];
 +
-+		for (let dev in fs.lsdir('/sys/class/net')) {
-+			for (let rule in zone.match_rules) {
-+				if (rule.family == 6 ||
-+				    (length(rule.devices_pos) && !length(filter(rule.devices_pos, p => matches(dev, p)))) ||
-+				    length(filter(rule.devices_neg, p => matches(dev, p))) ||
-+				    length(filter(rule.devices_neg_wildcard, p => matches(dev, p))))
-+					continue;
-+				push(devices, dev);
-+				break;
-+			}
++		for (let rule in zone.match_rules) {
++			if (rule.family == 6)
++				continue;
++			let selected = filter(names, dev =>
++				(!length(rule.devices_pos) || length(filter(rule.devices_pos, p => matches(dev, p)))) &&
++				!length(filter(rule.devices_neg, p => matches(dev, p))) &&
++				!length(filter(rule.devices_neg_wildcard, p => matches(dev, p))));
++			if (!length(selected))
++				continue;
++			push(devices, ...selected);
++			push(rules, { ...rule, devices_pos: sort(selected), devices_neg: null, devices_neg_wildcard: null });
 +		}
-+		return sort(uniq(devices));
++		return zones[zone.name] = { devices: sort(uniq(devices)), rules };
 +	},
 +
 +	trigger_reservations: function() {
@@ -184,9 +193,11 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +		}
 +
 +		// Packet eligibility and UPnP reservations use the same device snapshot.
-+		trigger.devices = this.trigger_devices(trigger.dest.zone);
++		let dest = this.trigger_zone(trigger.dest.zone);
++		trigger.devices = dest.devices;
++		trigger.dest_rules = dest.rules;
 +		let same_wan = other => other.name == trigger.dest.zone.name ||
-+			length(filter(this.trigger_devices(other), dev => dev in trigger.devices));
++			length(filter(this.trigger_zone(other).devices, dev => dev in trigger.devices));
 +		let overlap = port => port.invert
 +			? !(trigger.open_port.min >= port.min && trigger.open_port.max <= port.max)
 +			: (trigger.open_port.min <= port.max && trigger.open_port.max >= port.min);
@@ -210,6 +221,8 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 +		trigger.id = length(this.state.port_triggers) + 1;
 +		trigger.dest.zone.dflags.dnat = true;
 +		push(this.state.port_triggers ||= [], trigger);
- 	},
- 
++	},
++
  	ipsets: function() {
+ 		return this.state.ipsets;
+ 	},

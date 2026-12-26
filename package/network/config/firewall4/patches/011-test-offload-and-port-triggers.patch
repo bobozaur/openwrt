@@ -1,0 +1,598 @@
+Subject: [PATCH] tests: cover the offload chain and port trigger reservations
+
+Update the complete ruleset fixtures to include the persistent objects
+flushed on every reload. Check the generated trigger rules, ordering and
+device resolution with the standard mock filesystem and UCI harness.
+
+Upstream-Status: Inappropriate [tests for downstream features]
+---
+--- a/tests/01_configuration/01_ruleset
++++ b/tests/01_configuration/01_ruleset
+@@ -18,6 +18,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+@@ -122,13 +128,21 @@
+ 	chain forward {
+ 		type filter hook forward priority filter; policy drop;
+ 
+-		meta l4proto { tcp, udp } flow offload @ft;
++		jump flow_offload
+ 		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows"
+ 		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic"
+ 		iifname "pppoe-wan" jump forward_wan comment "!fw4: Handle wan IPv4/IPv6 forward traffic"
+ 		jump handle_reject
+ 	}
+ 
++	chain flow_offload {
++		meta nfproto ipv4 udp sport { 67, 68 } counter return comment "!fw4: Keep DHCPv4 source in slow path"
++		meta nfproto ipv4 udp dport { 67, 68 } counter return comment "!fw4: Keep DHCPv4 destination in slow path"
++		meta nfproto ipv6 udp sport { 546, 547 } counter return comment "!fw4: Keep DHCPv6 source in slow path"
++		meta nfproto ipv6 udp dport { 546, 547 } counter return comment "!fw4: Keep DHCPv6 destination in slow path"
++		meta l4proto { tcp, udp } flow offload @ft;
++	}
++
+ 	chain output {
+ 		type filter hook output priority filter; policy accept;
+ 
+--- a/tests/01_configuration/02_rule_order
++++ b/tests/01_configuration/02_rule_order
+@@ -64,6 +64,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- /dev/null
++++ b/tests/01_configuration/03_port_trigger
+@@ -0,0 +1,55 @@
++Check the trigger reservation, both offload exceptions, destination translation
++and lease handling for a single active WAN.
++
++-- Testcase --
++{%
++	let rules = render("./root/usr/share/firewall4/main.uc", {
++		getenv: key => key == 'ACTION' ? 'print' : null
++	});
++
++	for (let line in split(rules, '\n'))
++		if (match(line, /[pP]ort trigger|add element .*port_trigger|flow offload @ft/))
++			print(trim(line), '\n');
++%}
++-- End --
++
++-- File uci/helpers.json --
++{}
++-- End --
++
++-- File fs/opendir~_sys_class_net.json --
++["lo", "br-lan", "pppoe-wan"]
++-- End --
++
++-- File fs/open~_sys_class_net_br-lan.txt --
++1
++-- End --
++
++-- File fs/open~_sys_class_net_eth1.txt --
++1
++-- End --
++
++-- File uci/firewall.json --
++{
++	"defaults": [{ "flow_offloading": 1 }],
++	"zone": [
++		{ "name": "lan", "network": "lan", "auto_helper": 0 },
++		{ "name": "wan", "network": "wan", "auto_helper": 0 }
++	],
++	"port_trigger": [{
++		"name": "Example", "src": "lan", "dest": "wan",
++		"trigger_proto": "tcp", "trigger_port": "7000",
++		"open_proto": "udp", "open_port": "8000-8005", "timeout": 90
++	}]
++}
++-- End --
++
++-- Expect stdout --
++add element inet fw4 port_trigger_ports { "pppoe-wan" . udp . 8000-8005 }
++meta nfproto ipv4 iifname "br-lan" oifname "pppoe-wan" meta l4proto tcp th dport 7000 return comment "!fw4: Keep port trigger Example in software"
++meta nfproto ipv4 iifname "pppoe-wan" oifname "br-lan" meta l4proto tcp th sport 7000 return comment "!fw4: Keep port trigger Example in software"
++meta l4proto { tcp, udp } flow offload @ft;
++meta nfproto ipv4 iifname "pppoe-wan" fib daddr type local meta l4proto udp th dport 8000-8005 counter dnat ip to (meta mark & 0 | 1) . iifname map @port_trigger_owners comment "!fw4: Port trigger Example"
++meta nfproto ipv4 iifname "br-lan" oifname "pppoe-wan" ct direction original meta l4proto tcp th dport 7000 ((meta mark & 0 | 1) . oifname map @port_trigger_owners) ^ (ip saddr) == 0.0.0.0 update @port_trigger_owners { 1 . oifname timeout 90s : ip saddr } counter comment "!fw4: Refresh port trigger Example"
++meta nfproto ipv4 iifname "br-lan" oifname "pppoe-wan" ct direction original meta l4proto tcp th dport 7000 add @port_trigger_owners { 1 . oifname timeout 90s : ip saddr } counter comment "!fw4: Claim port trigger Example"
++-- End --
+--- /dev/null
++++ b/tests/01_configuration/04_trigger_devices
+@@ -0,0 +1,56 @@
++Resolve destination wildcards once for both triggers. Excluded and unrelated
++devices must stay out of both reservations and the offload exceptions.
++
++-- Testcase --
++{%
++	let fs = require("fs"), lsdir = fs.lsdir, reads = 0;
++	fs.lsdir = function(path) {
++		if (path == '/sys/class/net')
++			reads++;
++		return lsdir(path);
++	};
++	let rules = render("./root/usr/share/firewall4/main.uc", {
++		getenv: key => key == 'ACTION' ? 'print' : null
++	});
++
++	print("Device snapshots: ", reads, "\n");
++	for (let line in split(rules, '\n'))
++		if (match(line, /Keep port trigger|add element .*port_trigger/))
++			print(trim(line), '\n');
++%}
++-- End --
++
++-- File uci/helpers.json --
++{}
++-- End --
++
++-- File fs/opendir~_sys_class_net.json --
++["lo", "br-lan", "wan2", "wan0", "wan1", "eth0"]
++-- End --
++
++-- File fs/open~_sys_class_net_br-lan.txt --
++1
++-- End --
++
++-- File uci/firewall.json --
++{
++	"defaults": { "flow_offloading": 1 },
++	"zone": [
++		{ "name": "lan", "network": "lan", "auto_helper": 0 },
++		{ "name": "wan", "device": ["wan+", "!wan2"], "auto_helper": 0 }
++	],
++	"port_trigger": [
++		{ "name": "A", "src": "lan", "dest": "wan", "trigger_port": "7001", "open_proto": "tcp", "open_port": "8001" },
++		{ "name": "B", "src": "lan", "dest": "wan", "trigger_port": "7002", "open_proto": "udp", "open_port": "8002" }
++	]
++}
++-- End --
++
++-- Expect stdout --
++Device snapshots: 1
++add element inet fw4 port_trigger_ports { "wan0" . tcp . 8001, "wan0" . udp . 8002, "wan1" . tcp . 8001, "wan1" . udp . 8002 }
++meta nfproto ipv4 iifname "br-lan" oifname { "wan0", "wan1" } meta l4proto tcp th dport 7001 return comment "!fw4: Keep port trigger A in software"
++meta nfproto ipv4 iifname { "wan0", "wan1" } oifname "br-lan" meta l4proto tcp th sport 7001 return comment "!fw4: Keep port trigger A in software"
++meta nfproto ipv4 iifname "br-lan" oifname { "wan0", "wan1" } meta l4proto tcp th dport 7002 return comment "!fw4: Keep port trigger B in software"
++meta nfproto ipv4 iifname { "wan0", "wan1" } oifname "br-lan" meta l4proto tcp th sport 7002 return comment "!fw4: Keep port trigger B in software"
++-- End --
+--- a/tests/02_zones/01_policies
++++ b/tests/02_zones/01_policies
+@@ -63,6 +63,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/02_masq
++++ b/tests/02_zones/02_masq
+@@ -67,6 +67,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/03_masq_src_dest_restrictions
++++ b/tests/02_zones/03_masq_src_dest_restrictions
+@@ -93,6 +93,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/04_masq_allow_invalid
++++ b/tests/02_zones/04_masq_allow_invalid
+@@ -45,6 +45,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/04_wildcard_devices
++++ b/tests/02_zones/04_wildcard_devices
+@@ -84,6 +84,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/05_subnet_mask_matches
++++ b/tests/02_zones/05_subnet_mask_matches
+@@ -52,6 +52,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/06_family_selections
++++ b/tests/02_zones/06_family_selections
+@@ -86,6 +86,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/07_helpers
++++ b/tests/02_zones/07_helpers
+@@ -80,6 +80,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/02_zones/08_log_limit
++++ b/tests/02_zones/08_log_limit
+@@ -185,6 +185,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/01_direction
++++ b/tests/03_rules/01_direction
+@@ -48,6 +48,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/02_enabled
++++ b/tests/03_rules/02_enabled
+@@ -45,6 +45,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/03_constraints
++++ b/tests/03_rules/03_constraints
+@@ -81,6 +81,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/04_icmp
++++ b/tests/03_rules/04_icmp
+@@ -54,6 +54,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/05_mangle
++++ b/tests/03_rules/05_mangle
+@@ -149,6 +149,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/06_subnet_mask_matches
++++ b/tests/03_rules/06_subnet_mask_matches
+@@ -101,6 +101,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/07_redirect
++++ b/tests/03_rules/07_redirect
+@@ -133,6 +133,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/08_family_inheritance
++++ b/tests/03_rules/08_family_inheritance
+@@ -162,6 +162,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/09_time
++++ b/tests/03_rules/09_time
+@@ -116,6 +116,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/10_notrack
++++ b/tests/03_rules/10_notrack
+@@ -71,6 +71,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/11_log
++++ b/tests/03_rules/11_log
+@@ -88,6 +88,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/03_rules/12_mark
++++ b/tests/03_rules/12_mark
+@@ -75,6 +75,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/04_forwardings/01_family_selections
++++ b/tests/04_forwardings/01_family_selections
+@@ -60,6 +60,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/05_ipsets/01_declaration
++++ b/tests/05_ipsets/01_declaration
+@@ -46,6 +46,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/05_ipsets/02_usage
++++ b/tests/05_ipsets/02_usage
+@@ -104,6 +104,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/06_includes/01_nft_includes
++++ b/tests/06_includes/01_nft_includes
+@@ -126,6 +126,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ include "/usr/share/nftables.d/include-ruleset-start.nft"
+ 
+--- a/tests/06_includes/02_firewall.user_include
++++ b/tests/06_includes/02_firewall.user_include
+@@ -67,6 +67,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/06_includes/04_disabled_include
++++ b/tests/06_includes/04_disabled_include
+@@ -73,6 +73,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
+--- a/tests/06_includes/05_automatic_includes
++++ b/tests/06_includes/05_automatic_includes
+@@ -73,6 +73,12 @@
+ -- Expect stdout --
+ table inet fw4
+ flush table inet fw4
++# Fixed owned objects also exist without configured triggers, so deleting the last
++# section withdraws its leases and reservations in this same transaction.
++add map inet fw4 port_trigger_owners { type mark . ifname : ipv4_addr; flags dynamic,timeout; timeout 600s; size 4096; }
++flush map inet fw4 port_trigger_owners
++add set inet fw4 port_trigger_ports { type ifname . inet_proto . inet_service; flags interval; auto-merge; }
++flush set inet fw4 port_trigger_ports
+ 
+ table inet fw4 {
+ 	#
