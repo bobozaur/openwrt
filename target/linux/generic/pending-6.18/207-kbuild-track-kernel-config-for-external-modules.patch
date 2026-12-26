@@ -1,0 +1,25 @@
+Subject: [PATCH] kbuild: look up CONFIG dependencies in the kernel object tree
+
+External modules are built in their own output directory. The relative
+include/config paths emitted by fixdep resolve there, so wildcard silently
+drops dependencies on kernel configuration symbols. An incremental module
+build can then reuse objects compiled for a different kernel layout.
+
+Use the same objtree as scripts/Makefile.build uses for auto.conf. It is
+the kernel output directory for external modules and "." for the kernel
+itself, including when building with O=.
+
+Upstream-Status: Pending
+---
+
+--- a/scripts/basic/fixdep.c
++++ b/scripts/basic/fixdep.c
+@@ -172,7 +172,7 @@ static void use_config(const char *m, int
+ 		return;
+ 
+ 	/* Print out a dependency path from a symbol name. */
+-	printf("    $(wildcard include/config/%.*s) \\\n", slen, m);
++	printf("    $(wildcard $(objtree)/include/config/%.*s) \\\n", slen, m);
+ }
+ 
+ /* test if s ends in sub */

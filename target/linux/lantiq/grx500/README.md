@@ -41,6 +41,13 @@ enforces both kernel-bank bounds and the smaller rootfs-bank bound; a successful
 package build alone does not prove the complete image fits. Output is under
 `bin/targets/lantiq/grx500/`.
 
+When moving from an older checkout that built multiple profiles in one
+tree, save the images you need and run `make clean` before rebuilding.
+Older builds could reuse external kernel modules across incompatible
+kernel configurations. To check a profile switch, compare `ovpn.ko` in
+the resulting image with a clean build of the same profile at the same
+revision. Matching kernel release strings alone cannot detect this error.
+
 ## Forwarding and VPN acceleration
 
 The Ethernet driver uses threaded NAPI, and new installations default to
@@ -100,13 +107,15 @@ VPN processing has separate requirements:
   itself does not establish which driver handled a connection.
 
 An AX50 running the full profile at `36b38d012a` rebooted unexpectedly
-during an isolated OpenVPN DCO test. No serial trace or persistent crash
-log was available to establish the cause or the last completed test step.
-The image did not include EIP97 support. OpenVPN with DCO disabled completed
-an AES-256-GCM connection on the same build. Qualify DCO on a spare board
-with serial logging and a recovery path before enabling it in service.
-Verify tunnel setup, two-way traffic, rekey and teardown with software
-encryption first, independently of any EIP97 testing.
+during an isolated OpenVPN DCO test. The installed image contained an
+`ovpn.ko` built for the EIP97 RAM profile. It accessed `sk_buff.data` at offset
+164 while the kernel used 168. This mismatch could explain the reboot.
+No serial trace or persistent crash log establishes the cause. The image
+excluded EIP97, and OpenVPN with DCO disabled completed an AES-256-GCM
+connection. Qualify a rebuilt image on a spare board with serial logging
+and a recovery path before enabling DCO in service. Verify tunnel setup,
+two-way traffic, rekey and teardown with software encryption first,
+independently of any EIP97 testing.
 
 For a short rekey test on the isolated board, pair a DCO server with a
 userspace client. Set `reneg-sec 16 16` and `tran-window 10` on both
