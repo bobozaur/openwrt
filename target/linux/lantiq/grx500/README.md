@@ -100,8 +100,10 @@ VPN processing has separate requirements:
 The full and recovery profiles leave the GRX500 SafeXcel driver out. The
 separate `config/ax50-eip97.config` seed builds a RAM-only qualification
 image with `kmod-crypto-hw-eip97-grx500`, full kernel crypto self-tests,
-OpenVPN DCO, IPv4/IPv6 IPsec and `ip-full`. The module has no autoload
-entry and requires no EIP197 firmware. **Hardware validation is pending.**
+OpenVPN DCO, IPv4/IPv6 IPsec and `ip-full`. Selecting SquashFS makes this
+module unavailable, including for combined RAM and flash builds. The module
+has no autoload entry and requires no EIP197 firmware.
+**Hardware validation is pending.**
 Use a spare AX50 v1 with local serial access and a recovery plan. A DMA or
 interrupt fault can hang a request or require a power cycle.
 

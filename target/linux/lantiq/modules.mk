@@ -38,7 +38,7 @@ $(eval $(call KernelPackage,dsa-gswip))
 
 define KernelPackage/crypto-hw-eip97-grx500
   TITLE:=GRX500 SafeXcel EIP97 AES-GCM (experimental)
-  DEPENDS:=@TARGET_lantiq_grx500 @TARGET_ROOTFS_INITRAMFS \
+  DEPENDS:=@TARGET_lantiq_grx500 @TARGET_ROOTFS_INITRAMFS @!TARGET_ROOTFS_SQUASHFS \
 	+kmod-crypto-gcm +kmod-crypto-authenc +kmod-crypto-des \
 	+kmod-crypto-md5 +kmod-crypto-hmac +kmod-crypto-sha1 \
 	+kmod-crypto-sha256 +kmod-crypto-sha512
