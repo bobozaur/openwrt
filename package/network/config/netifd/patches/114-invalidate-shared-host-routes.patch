@@ -1,0 +1,55 @@
+Subject: [PATCH] interface-ip: reinstall shared host routes on withdrawal
+
+Linux can replace the same route when installing an endpoint exception
+over an exact underlay route. After a successful delete, force a fresh
+install for the affected destination even if its fallback looks identical.
+
+--- a/interface-ip.c
++++ b/interface-ip.c
+@@ -992,6 +992,23 @@
+ 	}
+ }
+ 
++/* An exact underlay route and a tunnel endpoint exception can share a
++ * single kernel entry. Its removal also invalidates the cached exception,
++ * even if a shorter prefix selects the same next hop and metric. */
++static void
++interface_invalidate_host_route(struct interface *iface, struct device_route *route)
++{
++	bool v6 = (route->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
++	struct device_route *host;
++
++	if (route->mask != (v6 ? 128 : 32))
++		return;
++
++	host = vlist_find(&iface->host_routes, route, host, node);
++	if (host && host->metric == route->metric && host->table == route->table)
++		host->enabled = false;
++}
++
+ static void
+ __interface_update_route(struct interface_ip_settings *ip,
+ 			 struct vlist_node *node_new,
+@@ -1019,8 +1036,10 @@
+ 			(route_old->enabled == enable_route(ip, route_new));
+ 
+ 	if (node_old) {
+-		if (!(route_old->flags & DEVADDR_EXTERNAL) && route_old->enabled && !keep)
+-			system_del_route(dev, route_old);
++		if (!(route_old->flags & DEVADDR_EXTERNAL) && route_old->enabled && !keep) {
++			if (!system_del_route(dev, route_old))
++				interface_invalidate_host_route(iface, route_old);
++		}
+ 
+ 		free(route_old);
+ 	}
+@@ -2146,7 +2165,8 @@
+ 	vlist_for_each_element_safe(&iface->host_routes, route, node, tmp) {
+ 		bool v6 = (route->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
+ 
+-		if (expired_before && (!route->valid_until || route->valid_until >= expired_before))
++		if (expired_before && route->enabled &&
++		    (!route->valid_until || route->valid_until >= expired_before))
+ 			continue;
+ 
+ 		r_next = NULL;
