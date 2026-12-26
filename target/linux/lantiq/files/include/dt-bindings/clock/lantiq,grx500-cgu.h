@@ -9,6 +9,7 @@
 #define GRX500_CLK_PCIE0		4
 #define GRX500_CLK_PCIE1		5
 #define GRX500_CLK_PCIE_PLL	6
-#define GRX500_CLK_COUNT		7
+#define GRX500_CLK_EIP97	7
+#define GRX500_CLK_COUNT	8
 
 #endif

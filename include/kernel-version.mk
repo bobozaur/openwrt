@@ -1,6 +1,6 @@
 
 # Use the default kernel version if the Makefile doesn't override it
-LINUX_RELEASE?=12
+LINUX_RELEASE?=13
 
 ifdef CONFIG_TESTING_KERNEL
   KERNEL_PATCHVER:=$(KERNEL_TESTING_PATCHVER)

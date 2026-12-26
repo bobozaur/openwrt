@@ -35,3 +35,22 @@ define KernelPackage/dsa-gswip/description
 endef
 
 $(eval $(call KernelPackage,dsa-gswip))
+
+define KernelPackage/crypto-hw-eip97-grx500
+  TITLE:=GRX500 SafeXcel EIP97 AES-GCM (experimental)
+  DEPENDS:=@TARGET_lantiq_grx500 @TARGET_ROOTFS_INITRAMFS \
+	+kmod-crypto-gcm +kmod-crypto-authenc +kmod-crypto-des \
+	+kmod-crypto-md5 +kmod-crypto-hmac +kmod-crypto-sha1 \
+	+kmod-crypto-sha256 +kmod-crypto-sha512
+  KCONFIG:=CONFIG_CRYPTO_HW=y CONFIG_CRYPTO_DEV_SAFEXCEL \
+	CONFIG_CRYPTO_SELFTESTS=y CONFIG_CRYPTO_SELFTESTS_FULL=y
+  FILES:=$(LINUX_DIR)/drivers/crypto/inside-secure/crypto_safexcel.ko
+  $(call AddDepends/crypto)
+endef
+
+define KernelPackage/crypto-hw-eip97-grx500/description
+  RAM boot qualification of the GRX500 EIP97 Crypto API driver. Load
+  crypto_safexcel manually from a serial console to run the self-tests.
+endef
+
+$(eval $(call KernelPackage,crypto-hw-eip97-grx500))

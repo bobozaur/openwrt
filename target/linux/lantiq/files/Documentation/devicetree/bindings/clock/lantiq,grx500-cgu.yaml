@@ -10,7 +10,7 @@ maintainers:
   - OpenWrt Development List <openwrt-devel@lists.openwrt.org>
 
 description: |
-  CPU and FPI clocks, USB and PCIe gates, and the shared PCIe reference PLL.
+  CPU and FPI clocks, USB, PCIe and EIP97 gates, and the shared PCIe reference PLL.
   Clock indices are defined in dt-bindings/clock/lantiq,grx500-cgu.h.
 
 properties:

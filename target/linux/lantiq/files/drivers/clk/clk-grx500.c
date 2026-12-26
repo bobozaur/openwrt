@@ -101,6 +101,7 @@ static void __init grx500_cgu_init(struct device_node *np)
 		{ "grx500-pcie0", 0x130, 1 },
 		{ "grx500-pcie1", 0x130, 17 },
 		{ "grx500-pcie-pll", 0, 0 },
+		{ "grx500-eip97", 0x120, 20 },
 	};
 	struct clk_hw_onecell_data *data;
 	struct regmap *map;
@@ -127,6 +128,8 @@ static void __init grx500_cgu_init(struct device_node *np)
 		struct clk_init_data init = {
 			.name = gates[i].name,
 			.ops = gates[i].status ? &grx500_gate_ops : &grx500_pcie_pll_ops,
+			/* Preserve the firmware gate until the crypto driver takes over. */
+			.flags = GRX500_CLK_USB0 + i == GRX500_CLK_EIP97 ? CLK_IGNORE_UNUSED : 0,
 		};
 		struct grx500_clk *clk = kzalloc(sizeof(*clk), GFP_KERNEL);
 

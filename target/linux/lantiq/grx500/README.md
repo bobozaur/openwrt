@@ -95,15 +95,71 @@ VPN processing has separate requirements:
   `/proc/crypto` lists registered algorithms and drivers. Registration by
   itself does not establish which driver handled a connection.
 
-The AX50 image has **no EIP97 VPN crypto offload**. The vendor interrupt
-mapping and the big-endian descriptor layout need a GRX500 port. For example,
-with a one-byte segment, first/last flags and five token words, the vendor
-EIP202 command format gives `0x05c00001`. Cross-compiling the Linux 6.18
-SafeXcel command structure for this target gives `0x00008305` in memory.
-Byte swapping alone cannot reconcile the two. A port needs validated
-descriptor packing, interrupt routing, DMA synchronization, reset and
-software fallback. Require kernel algorithm self-tests and on-device
-tunnel traffic, error recovery and CPU measurements before enabling it.
+### Experimental EIP97 support
+
+The full and recovery profiles leave the GRX500 SafeXcel driver out. The
+separate `config/ax50-eip97.config` seed builds a RAM-only qualification
+image with `kmod-crypto-hw-eip97-grx500`, full kernel crypto self-tests,
+OpenVPN DCO, IPv4/IPv6 IPsec and `ip-full`. The module has no autoload
+entry and requires no EIP197 firmware. **Hardware validation is pending.**
+Use a spare AX50 v1 with local serial access and a recovery plan. A DMA or
+interrupt fault can hang a request or require a power cycle.
+
+The driver offers `gcm(aes)` and `rfc4106(gcm(aes))`. It uses the two wired
+EIP202 rings and 32-bit addresses. Registers, descriptors and tokens use
+native big-endian words; the DMA engine swaps packet bytes within each
+word. For example, a one-byte segment with both segment flags and five
+token words gives `0x05c00001` on MIPS. The driver checks for the echoed
+command ID before consuming a result. A private buffer isolates unaligned
+packet data from other users of the same cache lines. Copying and queuing
+cost CPU time. Requests with empty input, no output payload, more than one
+page of input or output, or an unavailable DMA buffer go to software.
+
+After preparing the feeds as above, save any other build output, then run:
+
+```sh
+cp config/ax50-eip97.config .config
+make defconfig
+make -j8
+```
+
+Follow only the serial RAM boot steps below, stopping after `bootm`.
+**Do not install or flash the test image.** Keep a disconnected test LAN
+and collect a software baseline before loading the module. Then run:
+
+```sh
+modprobe crypto_safexcel
+dmesg | grep -Ei 'safexcel|eip97|alg:'
+grep -A6 '^driver .*: safexcel-' /proc/crypto
+grep '1e100000.crypto' /proc/interrupts
+```
+
+Wait for `selftest : passed` on both `safexcel-gcm-aes` and
+`safexcel-rfc4106-gcm-aes`. Check both ring IRQs. If debugfs is mounted at
+`/sys/kernel/debug`, sample these 32-bit counters after the tests and again
+after each run:
+
+```sh
+for f in /sys/kernel/debug/grx500-eip97/ring*/*; do
+    printf '%s: ' "$f"
+    cat "$f"
+done
+```
+
+`gcm_ok` and `rfc4106_ok` count successful hardware completions.
+`fallbacks` counts software submissions. `auth_failures` can increase
+during negative self-tests. Check `errors` and the kernel log for DMA,
+timeout or length failures. Do not start a tunnel if the tests fail,
+remain unknown, or produce no hardware completions.
+
+Recreate one tunnel at a time after loading the module. Confirm DCO or
+ESP and AES-GCM negotiation, then check the corresponding completion
+deltas in isolation. Compare both directions, short packets and MTU-sized
+packets with the same peer, cipher, shaping and routing policy. Record
+throughput, CPU per core, latency and loss. Verify rekey, bad-tag rejection,
+simultaneous traffic, repeated load/unload with idle tunnels removed, and
+recovery from a stalled ring before considering production use. WireGuard
+continues to use ChaCha20/Poly1305.
 
 ## Firmware and first use
 

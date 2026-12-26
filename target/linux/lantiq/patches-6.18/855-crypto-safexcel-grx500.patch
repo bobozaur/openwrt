@@ -1,0 +1,1216 @@
+Subject: [PATCH] crypto: inside-secure - support GRX500 EIP97 GCM lookaside
+
+The GRX500 has a big-endian EIP97 with 32-bit EIP202 descriptors.
+Use the native register and descriptor byte order, swap only payload
+bytes and give the device the six-word command and eight-word result
+formats. Reuse the SafeXcel GCM token builder and Linux key expansion.
+The CGU gate and two ring interrupts are platform resources.
+
+Restrict this platform to AES-GCM and RFC 4106. Isolate non-coherent
+DMA from caller-owned cache lines, stage the output until authentication
+succeeds and use a synchronous fallback outside the one-page DMA path.
+Require Crypto API tests and explicit module loading during bring-up.
+
+Register layout and transfer settings were checked against the AX50 v1
+GPL release, in particular EIP97/GlobalControl and EIP97/RingControl.
+The SoC choice fixes the descriptor ABI for this target kernel.
+
+Upstream-Status: Pending
+---
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -153,6 +153,8 @@
+ #define EIP197_HIA_RA_PE_CTRL(n)		(0x0010 + (8   * (n)))
+ #define EIP197_HIA_RA_PE_STAT			0x0014
+ #define EIP197_HIA_AIC_R_OFF(r)			((r) * 0x1000)
++#define EIP97_HIA_AIC_R_POL(r)			(0xe000 - EIP197_HIA_AIC_R_OFF(r))
++#define EIP97_HIA_AIC_R_TYPE(r)			(0xe004 - EIP197_HIA_AIC_R_OFF(r))
+ #define EIP197_HIA_AIC_R_ENABLE_CTRL(r)		(0xe008 - EIP197_HIA_AIC_R_OFF(r))
+ #define EIP197_HIA_AIC_R_ENABLED_STAT(r)	(0xe010 - EIP197_HIA_AIC_R_OFF(r))
+ #define EIP197_HIA_AIC_R_ACK(r)			(0xe010 - EIP197_HIA_AIC_R_OFF(r))
+@@ -216,7 +218,20 @@
+ #define EIP197_CS_RAM_CTRL			0xf7ff0
+ 
+ /* EIP197_HIA_xDR_DESC_SIZE */
+-#define EIP197_xDR_DESC_MODE_64BIT		BIT(31)
++#ifdef CONFIG_MACH_GRX500
++/* Native descriptor, context and token words; swap only packet bytes. */
++#define EIP197_xDR_DESC_MODE_ADDR		0
++#define EIP197_xDR_PACKET_SWAP			BIT(8)
++#define EIP197_CDR_BUFFERING			EIP197_HIA_xDR_WR_OWN_BUF
++#define EIP197_RDR_BUFFERING			(EIP197_HIA_xDR_WR_CTRL_BUF | \
++						 EIP197_HIA_xDR_WR_OWN_BUF)
++#else
++#define EIP197_xDR_DESC_MODE_ADDR		BIT(31)
++#define EIP197_xDR_PACKET_SWAP			0
++#define EIP197_CDR_BUFFERING			0
++#define EIP197_RDR_BUFFERING			(EIP197_HIA_xDR_WR_RES_BUF | \
++						 EIP197_HIA_xDR_WR_CTRL_BUF)
++#endif
+ #define EIP197_CDR_DESC_MODE_ADCP		BIT(30)
+ 
+ /* EIP197_HIA_xDR_DMA_CFG */
+@@ -308,10 +323,18 @@
+ #define EIP197_G_IRQ_PE(n)			BIT((n) + 20)
+ 
+ /* EIP197_HIA_MST_CTRL */
++#ifdef CONFIG_MACH_GRX500
++/* The GRX500 AXI4 master is not cache coherent. */
++#define RD_CACHE_3BITS				0
++#define WR_CACHE_3BITS				0
++#define RD_CACHE_4BITS				0
++#define WR_CACHE_4BITS				1
++#else
+ #define RD_CACHE_3BITS				0x5
+ #define WR_CACHE_3BITS				0x3
+ #define RD_CACHE_4BITS				(RD_CACHE_3BITS << 1 | BIT(0))
+ #define WR_CACHE_4BITS				(WR_CACHE_3BITS << 1 | BIT(0))
++#endif
+ #define EIP197_MST_CTRL_RD_CACHE(n)		(((n) & 0xf) << 0)
+ #define EIP197_MST_CTRL_WD_CACHE(n)		(((n) & 0xf) << 4)
+ #define EIP197_MST_CTRL_TX_MAX_CMD(n)		(((n) & 0xf) << 20)
+@@ -492,8 +515,18 @@
+ #define EIP197_CS_RC_PREV(x)			((x) << 10)
+ #define EIP197_RC_NULL				0x3ff
+ 
++/* GRX500 EIP202 copies this command ID into the completed result token. */
++#define EIP97_RESULT_DONE	0xedbe
++
+ /* Result data */
+ struct result_data_desc {
++#ifdef CONFIG_MACH_GRX500
++	u32 error_code:15;
++	u32 packet_length:17;
++	u32 reserved;
++	u32 application_id;
++	u32 trailing[3];
++#else
+ 	u32 packet_length:17;
+ 	u32 error_code:15;
+ 
+@@ -511,11 +544,21 @@
+ 	u16 rsvd1;
+ 
+ 	u32 rsvd2[5];
++#endif
+ } __packed;
+ 
+ 
+ /* Basic Result Descriptor format */
+ struct safexcel_result_desc {
++#ifdef CONFIG_MACH_GRX500
++	u32 result_size:8;
++	u32 first_seg:1;
++	u32 last_seg:1;
++	u32 buffer_overflow:1;
++	u32 descriptor_overflow:1;
++	u32 particle_size:20;
++	u32 data_lo;
++#else
+ 	u32 particle_size:17;
+ 	u8 rsvd0:3;
+ 	u8 descriptor_overflow:1;
+@@ -528,6 +571,7 @@
+ 
+ 	u32 data_lo;
+ 	u32 data_hi;
++#endif
+ } __packed;
+ 
+ /*
+@@ -540,10 +584,17 @@
+ 					 sizeof(u32))
+ 
+ struct safexcel_token {
++#ifdef CONFIG_MACH_GRX500
++	u32 opcode:4;
++	u32 instructions:9;
++	u32 stat:2;
++	u32 packet_length:17;
++#else
+ 	u32 packet_length:17;
+ 	u8 stat:2;
+ 	u16 instructions:9;
+ 	u8 opcode:4;
++#endif
+ } __packed;
+ 
+ #define EIP197_TOKEN_HASH_RESULT_VERIFY		BIT(16)
+@@ -583,6 +634,13 @@
+ 
+ /* Processing Engine Control Data  */
+ struct safexcel_control_data_desc {
++#ifdef CONFIG_MACH_GRX500
++	u32 type:2;
++	u32 options:13;
++	u32 packet_length:17;
++	u32 application_id;
++	u32 context_lo;
++#else
+ 	u32 packet_length:17;
+ 	u16 options:13;
+ 	u8 type:2;
+@@ -592,6 +650,7 @@
+ 
+ 	u32 context_lo;
+ 	u32 context_hi;
++#endif
+ 
+ 	u32 control0;
+ 	u32 control1;
+@@ -613,6 +672,15 @@
+ 
+ /* Basic Command Descriptor format */
+ struct safexcel_command_desc {
++#ifdef CONFIG_MACH_GRX500
++	u32 additional_cdata_size:8;
++	u32 first_seg:1;
++	u32 last_seg:1;
++	u32 rsvd0:2;
++	u32 particle_size:20;
++	u32 data_lo;
++	u32 atok_lo;
++#else
+ 	u32 particle_size:17;
+ 	u8 rsvd0:5;
+ 	u8 last_seg:1;
+@@ -626,6 +694,7 @@
+ 
+ 	u32 atok_lo;
+ 	u32 atok_hi;
++#endif
+ 
+ 	struct safexcel_control_data_desc control_data;
+ } __packed;
+@@ -633,6 +702,19 @@
+ #define EIP197_CD64_FETCH_SIZE		(sizeof(struct safexcel_command_desc) /\
+ 					sizeof(u32))
+ 
++#ifdef CONFIG_MACH_GRX500
++/* Only the first six words go into the EIP202 command FIFO. */
++#define EIP97_CD_WORDS		6
++#define EIP97_TOKEN_PREFIX	(2 + EIP197_EMB_TOKENS)
++static_assert(IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && !IS_ENABLED(CONFIG_SWAP_IO_SPACE));
++static_assert(offsetof(struct safexcel_command_desc, control_data.control0) ==
++	      EIP97_CD_WORDS * sizeof(u32));
++static_assert(sizeof(struct safexcel_command_desc) ==
++	      (EIP97_CD_WORDS + EIP97_TOKEN_PREFIX) * sizeof(u32));
++static_assert(EIP197_RD64_FETCH_SIZE == 2 && EIP197_RD64_RESULT_SIZE == 6);
++static_assert(sizeof(struct safexcel_token) == sizeof(u32));
++#endif
++
+ /*
+  * Internal structures & functions
+  */
+@@ -722,12 +804,18 @@
+ 
+ 	/* irq of this ring */
+ 	int irq;
++#ifdef CONFIG_MACH_GRX500
++	/* Only the ring IRQ thread writes completion counts. */
++	u32 gcm_ok, rfc4106_ok, auth_failures, errors;
++	atomic_t fallbacks;
++#endif
+ };
+ 
+ /* EIP integration context flags */
+ enum safexcel_eip_version {
+ 	/* Platform (EIP integration context) specifier */
+ 	EIP97IES_MRVL,
++	EIP97_GRX500,
+ 	EIP197B_MRVL,
+ 	EIP197D_MRVL,
+ 	EIP197_DEVBRD,
+@@ -832,6 +920,9 @@
+ 	atomic_t ring_used;
+ 
+ 	struct safexcel_ring *ring;
++#ifdef CONFIG_MACH_GRX500
++	struct dentry *debugfs;
++#endif
+ };
+ 
+ struct safexcel_context {
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -5,12 +5,15 @@
+  * Antoine Tenart <antoine.tenart@free-electrons.com>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/dmapool.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_irq.h>
+@@ -502,7 +505,7 @@
+ 	 * Since we're using command desc's way larger than formally specified,
+ 	 * we need to check whether we can fit even 1 for low-end EIP196's!
+ 	 */
+-	if (!cd_fetch_cnt) {
++	if (cd_fetch_cnt <= 0) {
+ 		dev_err(priv->dev, "Unable to fit even 1 command desc!\n");
+ 		return -ENODEV;
+ 	}
+@@ -514,7 +517,7 @@
+ 		writel(upper_32_bits(priv->ring[i].cdr.base_dma),
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
+ 
+-		writel(EIP197_xDR_DESC_MODE_64BIT | EIP197_CDR_DESC_MODE_ADCP |
++		writel(EIP197_xDR_DESC_MODE_ADDR | EIP197_CDR_DESC_MODE_ADCP |
+ 		       (priv->config.cd_offset << 14) | priv->config.cd_size,
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
+ 		writel(((cd_fetch_cnt *
+@@ -525,6 +528,7 @@
+ 		/* Configure DMA tx control */
+ 		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+ 		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
++		val |= EIP197_xDR_PACKET_SWAP | EIP197_CDR_BUFFERING;
+ 		writel(val, EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+ 
+ 		/* clear any pending interrupt */
+@@ -554,6 +558,8 @@
+ 		rd_fetch_cnt = ((1 << priv->hwconfig.hwrfsize) /
+ 				rd_size_rnd) - 1;
+ 	}
++	if (rd_fetch_cnt <= 0)
++		return -ENODEV;
+ 
+ 	for (i = 0; i < priv->config.rings; i++) {
+ 		/* ring base address */
+@@ -562,7 +568,7 @@
+ 		writel(upper_32_bits(priv->ring[i].rdr.base_dma),
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
+ 
+-		writel(EIP197_xDR_DESC_MODE_64BIT | (priv->config.rd_offset << 14) |
++		writel(EIP197_xDR_DESC_MODE_ADDR | (priv->config.rd_offset << 14) |
+ 		       priv->config.rd_size,
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
+ 
+@@ -574,7 +580,7 @@
+ 		/* Configure DMA tx control */
+ 		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+ 		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_WR_RES_BUF | EIP197_HIA_xDR_WR_CTRL_BUF;
++		val |= EIP197_xDR_PACKET_SWAP | EIP197_RDR_BUFFERING;
+ 		writel(val,
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+ 
+@@ -593,6 +599,7 @@
+ 
+ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
+ {
++	int ipbuflo = 6, ipbufhi = 9, itbufhi = 7;
+ 	u32 val;
+ 	int i, ret, pe, opbuflo, opbufhi;
+ 
+@@ -609,6 +616,31 @@
+ 		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++		u32 opts = readl(EIP197_GLOBAL(priv) + EIP197_OPTIONS);
++		u32 hia = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_OPTIONS);
++		int width = priv->hwconfig.hwdataw + 2;
++		int limit = FIELD_GET(GENMASK(24, 20), hia) - 1;
++
++		/* Buffer sizes are log2(bus words); DMA thresholds are log2(bytes). */
++		if (limit < 2)
++			return -ENODEV;
++		limit = min(limit, 15);
++		ipbufhi = min_t(int, width + FIELD_GET(GENMASK(11, 8), opts), limit);
++		ipbuflo = ipbufhi - 1;
++		itbufhi = min_t(int, width + FIELD_GET(GENMASK(7, 4), opts), min(7, limit));
++		opbufhi = min_t(int, width + FIELD_GET(GENMASK(19, 16), opts), limit);
++
++		/* Preserve slave byte ordering; use the AXI4 burst and timeout fields. */
++		val = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
++		val &= ~GENMASK(7, 4);
++		val |= FIELD_PREP(GENMASK(7, 4), 4) | GENMASK(29, 26);
++		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
++	} else {
++		opbufhi = priv->hwconfig.hwnumpes > 4 ? 10 : 8;
++	}
++	opbuflo = opbufhi - 1;
++
+ 	/* Configure wr/rd cache values */
+ 	writel(EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
+ 	       EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS),
+@@ -630,30 +662,42 @@
+ 		writel(EIP197_DxE_THR_CTRL_RESET_PE,
+ 		       EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
+ 
++		if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++			/* Hold both AXI masters in reset until both report idle. */
++			writel(EIP197_DxE_THR_CTRL_RESET_PE,
++			       EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
++			ret = readl_poll_timeout(EIP197_HIA_DFE_THR(priv) +
++						 EIP197_HIA_DFE_THR_STAT(pe), val,
++						 (val & GENMASK(15, 12)) == GENMASK(15, 12),
++						 10, 100000);
++			if (ret)
++				return ret;
++		}
++
+ 		if (priv->flags & EIP197_PE_ARB)
+ 			/* Reset HIA input interface arbiter (if present) */
+ 			writel(EIP197_HIA_RA_PE_CTRL_RESET,
+ 			       EIP197_HIA_AIC(priv) + EIP197_HIA_RA_PE_CTRL(pe));
+ 
+ 		/* DMA transfer size to use */
+-		val = EIP197_HIA_DFE_CFG_DIS_DEBUG;
+-		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(6) |
+-		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(9);
+-		val |= EIP197_HIA_DxE_CFG_MIN_CTRL_SIZE(6) |
+-		       EIP197_HIA_DxE_CFG_MAX_CTRL_SIZE(7);
++		val = IS_ENABLED(CONFIG_MACH_GRX500) ? BIT(31) : EIP197_HIA_DFE_CFG_DIS_DEBUG;
++		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(ipbuflo) |
++		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(ipbufhi);
++		val |= EIP197_HIA_DxE_CFG_MIN_CTRL_SIZE(itbufhi - 1) |
++		       EIP197_HIA_DxE_CFG_MAX_CTRL_SIZE(itbufhi);
+ 		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(RD_CACHE_3BITS);
+ 		val |= EIP197_HIA_DxE_CFG_CTRL_CACHE_CTRL(RD_CACHE_3BITS);
+ 		writel(val, EIP197_HIA_DFE(priv) + EIP197_HIA_DFE_CFG(pe));
+ 
+-		/* Leave the DFE threads reset state */
+-		writel(0, EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
++		if (!IS_ENABLED(CONFIG_MACH_GRX500))
++			writel(0, EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
+ 
+ 		/* Configure the processing engine thresholds */
+-		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
+-		       EIP197_PE_IN_xBUF_THRES_MAX(9),
++		writel(EIP197_PE_IN_xBUF_THRES_MIN(ipbuflo) |
++		       EIP197_PE_IN_xBUF_THRES_MAX(ipbufhi),
+ 		       EIP197_PE(priv) + EIP197_PE_IN_DBUF_THRES(pe));
+-		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
+-		       EIP197_PE_IN_xBUF_THRES_MAX(7),
++		writel(EIP197_PE_IN_xBUF_THRES_MIN(itbufhi - 1) |
++		       EIP197_PE_IN_xBUF_THRES_MAX(itbufhi),
+ 		       EIP197_PE(priv) + EIP197_PE_IN_TBUF_THRES(pe));
+ 
+ 		if (priv->flags & SAFEXCEL_HW_EIP197)
+@@ -665,27 +709,26 @@
+ 		/* Data Store Engine configuration */
+ 
+ 		/* Reset all DSE threads */
+-		writel(EIP197_DxE_THR_CTRL_RESET_PE,
+-		       EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
++		if (!IS_ENABLED(CONFIG_MACH_GRX500))
++			writel(EIP197_DxE_THR_CTRL_RESET_PE,
++			       EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
+ 
+ 		/* Wait for all DSE threads to complete */
+-		while ((readl(EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_STAT(pe)) &
+-			GENMASK(15, 12)) != GENMASK(15, 12))
+-			;
++		ret = readl_poll_timeout(EIP197_HIA_DSE_THR(priv) +
++					 EIP197_HIA_DSE_THR_STAT(pe), val,
++					 (val & GENMASK(15, 12)) == GENMASK(15, 12),
++					 10, 100000);
++		if (ret)
++			return ret;
++		if (IS_ENABLED(CONFIG_MACH_GRX500))
++			writel(0, EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
+ 
+ 		/* DMA transfer size to use */
+-		if (priv->hwconfig.hwnumpes > 4) {
+-			opbuflo = 9;
+-			opbufhi = 10;
+-		} else {
+-			opbuflo = 7;
+-			opbufhi = 8;
+-		}
+-		val = EIP197_HIA_DSE_CFG_DIS_DEBUG;
++		val = IS_ENABLED(CONFIG_MACH_GRX500) ? BIT(31) | BIT(15) :
++		      EIP197_HIA_DSE_CFG_DIS_DEBUG | EIP197_HIA_DSE_CFG_ALWAYS_BUFFERABLE;
+ 		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(opbuflo) |
+ 		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(opbufhi);
+ 		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(WR_CACHE_3BITS);
+-		val |= EIP197_HIA_DSE_CFG_ALWAYS_BUFFERABLE;
+ 		/* FIXME: instability issues can occur for EIP97 but disabling
+ 		 * it impacts performance.
+ 		 */
+@@ -707,13 +750,16 @@
+ 		val = EIP197_PE_EIP96_TOKEN_CTRL_CTX_UPDATES |
+ 		      EIP197_PE_EIP96_TOKEN_CTRL_NO_TOKEN_WAIT |
+ 		      EIP197_PE_EIP96_TOKEN_CTRL_ENABLE_TIMEOUT;
++		if (IS_ENABLED(CONFIG_MACH_GRX500))
++			val = EIP197_PE_EIP96_TOKEN_CTRL_ENABLE_TIMEOUT | BIT(14) | BIT(2);
+ 		writel(val, EIP197_PE(priv) + EIP197_PE_EIP96_TOKEN_CTRL(pe));
+ 
+ 		/* H/W capabilities selection: just enable everything */
+ 		writel(EIP197_FUNCTION_ALL,
+ 		       EIP197_PE(priv) + EIP197_PE_EIP96_FUNCTION_EN(pe));
+-		writel(EIP197_FUNCTION_ALL,
+-		       EIP197_PE(priv) + EIP197_PE_EIP96_FUNCTION2_EN(pe));
++		if (!IS_ENABLED(CONFIG_MACH_GRX500))
++			writel(EIP197_FUNCTION_ALL,
++			       EIP197_PE(priv) + EIP197_PE_EIP96_FUNCTION2_EN(pe));
+ 	}
+ 
+ 	/* Command Descriptor Rings prepare */
+@@ -721,6 +767,11 @@
+ 		/* Clear interrupts for this ring */
+ 		writel(GENMASK(31, 0),
+ 		       EIP197_HIA_AIC_R(priv) + EIP197_HIA_AIC_R_ENABLE_CLR(i));
++		if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++			/* Internal EIP201 inputs are active low, level triggered. */
++			writel(0, EIP197_HIA_AIC_R(priv) + EIP97_HIA_AIC_R_POL(i));
++			writel(0, EIP197_HIA_AIC_R(priv) + EIP97_HIA_AIC_R_TYPE(i));
++		}
+ 
+ 		/* Disable external triggering */
+ 		writel(0, EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_CFG);
+@@ -815,6 +866,9 @@
+ 	writel(EIP197_HIA_RDR_THRESH_PKT_MODE |
+ 	       EIP197_HIA_RDR_THRESH_PROC_PKT(coal),
+ 	       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_THRESH);
++	/* Flush the GRX500 posted threshold write before posting descriptors. */
++	if (IS_ENABLED(CONFIG_MACH_GRX500))
++		readl(EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_RING_BASE_ADDR_LO);
+ }
+ 
+ void safexcel_dequeue(struct safexcel_crypto_priv *priv, int ring)
+@@ -886,6 +940,8 @@
+ 
+ 	spin_unlock_bh(&priv->ring[ring].lock);
+ 
++	/* Publish the descriptor contents, including cleared completion IDs. */
++	dma_wmb();
+ 	/* let the RDR know we have pending descriptors */
+ 	writel((rdesc * priv->config.rd_offset),
+ 	       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_PREP_COUNT);
+@@ -1032,8 +1088,8 @@
+ 		ndesc = ctx->handle_result(priv, ring, req,
+ 					   &should_complete, &ret);
+ 		if (ndesc < 0) {
+-			dev_err(priv->dev, "failed to handle result (%d)\n",
+-				ndesc);
++			dev_err_ratelimited(priv->dev, "failed to handle result (%d)\n",
++					    ndesc);
+ 			goto acknowledge;
+ 		}
+ 
+@@ -1056,7 +1112,7 @@
+ 	/* If the number of requests overflowed the counter, try to proceed more
+ 	 * requests.
+ 	 */
+-	if (nreq == EIP197_xDR_PROC_xD_PKT_MASK)
++	if (i == EIP197_xDR_PROC_xD_PKT_MASK)
+ 		goto handle_results;
+ 
+ requests_left:
+@@ -1099,13 +1155,14 @@
+ 	if (status & EIP197_RDR_IRQ(ring)) {
+ 		stat = readl(EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_STAT);
+ 
+-		if (unlikely(stat & EIP197_xDR_ERR)) {
++		rc = IRQ_HANDLED;
++		if (unlikely(stat & (EIP197_xDR_ERR | EIP197_xDR_DMA_ERR))) {
+ 			/*
+ 			 * Fatal error, the RDR is unusable and must be
+ 			 * reinitialized. This should not happen under
+ 			 * normal circumstances.
+ 			 */
+-			dev_err(priv->dev, "RDR: fatal error.\n");
++			dev_err_ratelimited(priv->dev, "RDR%d: fatal error %#x\n", ring, stat);
+ 		} else if (likely(stat & EIP197_xDR_THRESH)) {
+ 			rc = IRQ_WAKE_THREAD;
+ 		}
+@@ -1113,6 +1170,8 @@
+ 		/* ACK the interrupts */
+ 		writel(stat & 0xff,
+ 		       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_STAT);
++		if (IS_ENABLED(CONFIG_MACH_GRX500))
++			readl(EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_RING_BASE_ADDR_LO);
+ 	}
+ 
+ 	/* ACK the interrupts */
+@@ -1169,8 +1228,8 @@
+ 		return -ENXIO;
+ 	}
+ 
+-	ret = devm_request_threaded_irq(dev, irq, handler,
+-					threaded_handler, IRQF_ONESHOT,
++	ret = devm_request_threaded_irq(dev, irq, handler, threaded_handler,
++					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 					dev_name(dev), ring_irq_priv);
+ 	if (ret) {
+ 		dev_err(dev, "unable to request IRQ %d\n", irq);
+@@ -1185,6 +1244,10 @@
+ }
+ 
+ static struct safexcel_alg_template *safexcel_algs[] = {
++#ifdef CONFIG_MACH_GRX500
++	&safexcel_alg_gcm,
++	&safexcel_alg_rfc4106_gcm,
++#else
+ 	&safexcel_alg_ecb_des,
+ 	&safexcel_alg_cbc_des,
+ 	&safexcel_alg_ecb_des3_ede,
+@@ -1253,6 +1316,7 @@
+ 	&safexcel_alg_rfc4106_gcm,
+ 	&safexcel_alg_rfc4543_gcm,
+ 	&safexcel_alg_rfc4309_ccm,
++#endif
+ };
+ 
+ static int safexcel_register_algorithms(struct safexcel_crypto_priv *priv)
+@@ -1336,6 +1400,11 @@
+ 
+ 	/* res token is behind the descr, but ofs must be rounded to buswdth */
+ 	priv->config.res_offset = (EIP197_RD64_FETCH_SIZE + mask) & ~mask;
++#ifdef CONFIG_MACH_GRX500
++	/* The 32-bit RDR puts the result token immediately after data_lo. */
++	priv->config.cd_size = EIP97_CD_WORDS;
++	priv->config.res_offset = EIP197_RD64_FETCH_SIZE;
++#endif
+ 	/* now the size of the descr is this 1st part plus the result struct */
+ 	priv->config.rd_size    = priv->config.res_offset +
+ 				  EIP197_RD64_RESULT_SIZE;
+@@ -1410,6 +1479,9 @@
+ 	mask = 0;  /* do not swap */
+ 	if (EIP197_REG_LO16(version) == EIP197_HIA_VERSION_LE) {
+ 		priv->hwconfig.hiaver = EIP197_VERSION_MASK(version);
++	} else if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++		/* No slave byte swap or alternate register window on GRX500. */
++		return -ENODEV;
+ 	} else if (EIP197_REG_HI16(version) == EIP197_HIA_VERSION_BE) {
+ 		/* read back byte-swapped, so complement byte swap bits */
+ 		mask = EIP197_MST_CTRL_BYTE_SWAP_BITS;
+@@ -1561,6 +1633,8 @@
+ 
+ 	/* Scan for ring AIC's */
+ 	for (i = 0; i < EIP197_MAX_RING_AIC; i++) {
++		if (IS_ENABLED(CONFIG_MACH_GRX500) && i == 2)
++			break;
+ 		version = readl(EIP197_HIA_AIC_R(priv) +
+ 				EIP197_HIA_AIC_R_VERSION(i));
+ 		if (EIP197_REG_LO16(version) != EIP201_VERSION_LE)
+@@ -1588,6 +1662,13 @@
+ 		 priv->hwconfig.ocever, priv->hwconfig.psever);
+ 
+ 	safexcel_configure(priv);
++	if (!priv->config.rings)
++		return -EINVAL;
++	if (IS_ENABLED(CONFIG_MACH_GRX500) &&
++	    (priv->hwconfig.hwdataw > 2 ||
++	     (priv->hwconfig.algo_flags & safexcel_alg_gcm.algo_mask) !=
++	     safexcel_alg_gcm.algo_mask))
++		return dev_err_probe(dev, -ENODEV, "Unsupported EIP97 configuration\n");
+ 
+ 	if (IS_ENABLED(CONFIG_PCI) && priv->data->version == EIP197_DEVBRD) {
+ 		/*
+@@ -1689,9 +1770,14 @@
+ 		goto err_cleanup_rings;
+ 	}
+ 
++	for (i = 0; i < priv->config.rings; i++)
++		enable_irq(priv->ring[i].irq);
++
+ 	ret = safexcel_register_algorithms(priv);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to register algorithms (%d)\n", ret);
++		for (i = 0; i < priv->config.rings; i++)
++			disable_irq(priv->ring[i].irq);
+ 		goto err_cleanup_rings;
+ 	}
+ 
+@@ -1727,6 +1813,28 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_MACH_GRX500
++static void safexcel_grx500_debugfs_init(struct safexcel_crypto_priv *priv)
++{
++	int i;
++
++	priv->debugfs = debugfs_create_dir("grx500-eip97", NULL);
++	for (i = 0; i < priv->config.rings; i++) {
++		struct safexcel_ring *ring = &priv->ring[i];
++		struct dentry *dir;
++		char name[16];
++
++		snprintf(name, sizeof(name), "ring%d", i);
++		dir = debugfs_create_dir(name, priv->debugfs);
++		debugfs_create_u32("gcm_ok", 0400, dir, &ring->gcm_ok);
++		debugfs_create_u32("rfc4106_ok", 0400, dir, &ring->rfc4106_ok);
++		debugfs_create_u32("auth_failures", 0400, dir, &ring->auth_failures);
++		debugfs_create_u32("errors", 0400, dir, &ring->errors);
++		debugfs_create_atomic_t("fallbacks", 0400, dir, &ring->fallbacks);
++	}
++}
++#endif
++
+ /* for Device Tree platform driver */
+ 
+ static int safexcel_probe(struct platform_device *pdev)
+@@ -1750,49 +1858,28 @@
+ 		return PTR_ERR(priv->base);
+ 	}
+ 
+-	priv->clk = devm_clk_get(&pdev->dev, NULL);
+-	ret = PTR_ERR_OR_ZERO(priv->clk);
+-	/* The clock isn't mandatory */
+-	if  (ret != -ENOENT) {
+-		if (ret)
+-			return ret;
+-
+-		ret = clk_prepare_enable(priv->clk);
+-		if (ret) {
+-			dev_err(dev, "unable to enable clk (%d)\n", ret);
+-			return ret;
+-		}
+-	}
+-
+-	priv->reg_clk = devm_clk_get(&pdev->dev, "reg");
+-	ret = PTR_ERR_OR_ZERO(priv->reg_clk);
+-	/* The clock isn't mandatory */
+-	if  (ret != -ENOENT) {
+-		if (ret)
+-			goto err_core_clk;
+-
+-		ret = clk_prepare_enable(priv->reg_clk);
+-		if (ret) {
+-			dev_err(dev, "unable to enable reg clk (%d)\n", ret);
+-			goto err_core_clk;
+-		}
++	if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++		if (!IS_ENABLED(CONFIG_CRYPTO_SELFTESTS))
++			return dev_err_probe(dev, -EOPNOTSUPP, "Crypto self-tests required\n");
++		priv->clk = devm_clk_get_enabled(dev, NULL);
++	} else {
++		priv->clk = devm_clk_get_optional_enabled(dev, NULL);
+ 	}
++	if (IS_ERR(priv->clk))
++		return dev_err_probe(dev, PTR_ERR(priv->clk), "Cannot enable clock\n");
++	priv->reg_clk = devm_clk_get_optional_enabled(dev, "reg");
++	if (IS_ERR(priv->reg_clk))
++		return dev_err_probe(dev, PTR_ERR(priv->reg_clk), "Cannot enable reg clock\n");
+ 
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
++	ret = dma_set_mask_and_coherent(dev, IS_ENABLED(CONFIG_MACH_GRX500) ?
++					DMA_BIT_MASK(32) : DMA_BIT_MASK(64));
+ 	if (ret)
+-		goto err_reg_clk;
+-
+-	/* Generic EIP97/EIP197 device probing */
++		return ret;
+ 	ret = safexcel_probe_generic(pdev, priv, 0);
+-	if (ret)
+-		goto err_reg_clk;
+-
+-	return 0;
+-
+-err_reg_clk:
+-	clk_disable_unprepare(priv->reg_clk);
+-err_core_clk:
+-	clk_disable_unprepare(priv->clk);
++#ifdef CONFIG_MACH_GRX500
++	if (!ret)
++		safexcel_grx500_debugfs_init(priv);
++#endif
+ 	return ret;
+ }
+ 
+@@ -1801,18 +1888,30 @@
+ 	struct safexcel_crypto_priv *priv = platform_get_drvdata(pdev);
+ 	int i;
+ 
++#ifdef CONFIG_MACH_GRX500
++	debugfs_remove(priv->debugfs);
++#endif
+ 	safexcel_unregister_algorithms(priv);
+-	safexcel_hw_reset_rings(priv);
+-
+-	clk_disable_unprepare(priv->reg_clk);
+-	clk_disable_unprepare(priv->clk);
+ 
+ 	for (i = 0; i < priv->config.rings; i++) {
++		disable_irq(priv->ring[i].irq);
+ 		irq_set_affinity_hint(priv->ring[i].irq, NULL);
+ 		destroy_workqueue(priv->ring[i].workqueue);
+ 	}
++	safexcel_hw_reset_rings(priv);
+ }
+ 
++#ifdef CONFIG_MACH_GRX500
++static const struct safexcel_priv_data eip97_grx500_data = {
++	.version = EIP97_GRX500,
++};
++
++static const struct of_device_id safexcel_of_match_table[] = {
++	{ .compatible = "lantiq,grx500-eip97", .data = &eip97_grx500_data },
++	{}
++};
++/* Require explicit module load during hardware qualification. */
++#else
+ static const struct safexcel_priv_data eip97ies_mrvl_data = {
+ 	.version = EIP97IES_MRVL,
+ };
+@@ -1864,6 +1963,7 @@
+ };
+ 
+ MODULE_DEVICE_TABLE(of, safexcel_of_match_table);
++#endif
+ 
+ static struct platform_driver  crypto_safexcel = {
+ 	.probe		= safexcel_probe,
+@@ -1871,9 +1971,13 @@
+ 	.driver		= {
+ 		.name	= "crypto-safexcel",
+ 		.of_match_table = safexcel_of_match_table,
++		.suppress_bind_attrs = IS_ENABLED(CONFIG_MACH_GRX500),
+ 	},
+ };
+ 
++#ifdef CONFIG_MACH_GRX500
++module_platform_driver(crypto_safexcel);
++#else
+ /* PCIE devices - i.e. Inside Secure development boards */
+ 
+ static int safexcel_pci_probe(struct pci_dev *pdev,
+@@ -2024,6 +2128,7 @@
+ 
+ module_init(safexcel_init);
+ module_exit(safexcel_exit);
++#endif
+ 
+ MODULE_AUTHOR("Antoine Tenart <antoine.tenart@free-electrons.com>");
+ MODULE_AUTHOR("Ofer Heifetz <oferh@marvell.com>");
+@@ -2032,6 +2137,7 @@
+ MODULE_LICENSE("GPL v2");
+ MODULE_IMPORT_NS("CRYPTO_INTERNAL");
+ 
++#ifndef CONFIG_MACH_GRX500
+ MODULE_FIRMWARE("ifpp.bin");
+ MODULE_FIRMWARE("ipue.bin");
+ MODULE_FIRMWARE("inside-secure/eip197b/ifpp.bin");
+@@ -2040,3 +2146,4 @@
+ MODULE_FIRMWARE("inside-secure/eip197d/ipue.bin");
+ MODULE_FIRMWARE("inside-secure/eip197_minifw/ifpp.bin");
+ MODULE_FIRMWARE("inside-secure/eip197_minifw/ipue.bin");
++#endif
+--- a/drivers/crypto/inside-secure/safexcel_ring.c
++++ b/drivers/crypto/inside-secure/safexcel_ring.c
+@@ -49,7 +49,9 @@
+ 	atok = cdr->shbase_dma;
+ 	for (i = 0; i < EIP197_DEFAULT_RING_SIZE; i++) {
+ 		cdesc->atok_lo = lower_32_bits(atok);
++#ifndef CONFIG_MACH_GRX500
+ 		cdesc->atok_hi = upper_32_bits(atok);
++#endif
+ 		cdesc = (void *)cdesc + cdr->offset;
+ 		atok += cdr->shoffset;
+ 	}
+@@ -71,7 +73,7 @@
+ 
+ inline int safexcel_select_ring(struct safexcel_crypto_priv *priv)
+ {
+-	return (atomic_inc_return(&priv->ring_used) % priv->config.rings);
++	return (unsigned int)atomic_inc_return(&priv->ring_used) % priv->config.rings;
+ }
+ 
+ static void *safexcel_ring_next_cwptr(struct safexcel_crypto_priv *priv,
+@@ -196,9 +198,11 @@
+ 	cdesc->last_seg = last;
+ 	cdesc->first_seg = first;
+ 	cdesc->additional_cdata_size = 0;
+-	cdesc->rsvd1 = 0;
+ 	cdesc->data_lo = lower_32_bits(data);
++#ifndef CONFIG_MACH_GRX500
++	cdesc->rsvd1 = 0;
+ 	cdesc->data_hi = upper_32_bits(data);
++#endif
+ 
+ 	if (first) {
+ 		/*
+@@ -208,14 +212,21 @@
+ 		 * also be running older firmware.
+ 		 */
+ 		cdesc->control_data.packet_length = full_data_len ?: 1;
++		cdesc->control_data.type = EIP197_TYPE_BCLA;
++#ifdef CONFIG_MACH_GRX500
++		cdesc->control_data.options = EIP197_OPTION_MAGIC_VALUE |
++					      EIP197_OPTION_CTX_CTRL_IN_CMD;
++		cdesc->control_data.application_id = EIP97_RESULT_DONE;
++		cdesc->control_data.context_lo = lower_32_bits(context);
++#else
+ 		cdesc->control_data.options = EIP197_OPTION_MAGIC_VALUE |
+ 					      EIP197_OPTION_64BIT_CTX |
+ 					      EIP197_OPTION_CTX_CTRL_IN_CMD |
+ 					      EIP197_OPTION_RC_AUTO;
+-		cdesc->control_data.type = EIP197_TYPE_BCLA;
+ 		cdesc->control_data.context_lo = lower_32_bits(context) |
+ 						 EIP197_CONTEXT_SMALL;
+ 		cdesc->control_data.context_hi = upper_32_bits(context);
++#endif
+ 	}
+ 
+ 	return cdesc;
+@@ -235,15 +246,23 @@
+ 		return rdesc;
+ 
+ 	rdesc->particle_size = len;
+-	rdesc->rsvd0 = 0;
+-	rdesc->descriptor_overflow = 1; /* assume error */
+-	rdesc->buffer_overflow = 1;     /* assume error */
+ 	rdesc->last_seg = last;
+ 	rdesc->first_seg = first;
++	rdesc->data_lo = lower_32_bits(data);
++#ifdef CONFIG_MACH_GRX500
++	/* Only the segment flags and buffer length belong in a prepared RD. */
++	rdesc->descriptor_overflow = 0;
++	rdesc->buffer_overflow = 0;
++	rdesc->result_size = 0;
++	rtoken->application_id = 0;
++#else
++	rdesc->descriptor_overflow = 1; /* assume error */
++	rdesc->buffer_overflow = 1;
+ 	rdesc->result_size = EIP197_RD64_RESULT_SIZE;
++	rdesc->rsvd0 = 0;
+ 	rdesc->rsvd1 = 0;
+-	rdesc->data_lo = lower_32_bits(data);
+ 	rdesc->data_hi = upper_32_bits(data);
++#endif
+ 
+ 	/* Clear length in result token */
+ 	rtoken->packet_length = 0;
+--- a/drivers/crypto/inside-secure/safexcel_cipher.c
++++ b/drivers/crypto/inside-secure/safexcel_cipher.c
+@@ -9,6 +9,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/dmapool.h>
++#include <linux/iopoll.h>
+ #include <crypto/aead.h>
+ #include <crypto/aes.h>
+ #include <crypto/authenc.h>
+@@ -72,6 +73,11 @@
+ 	unsigned int rdescs;
+ 	bool needs_inv;
+ 	int  nr_src, nr_dst;
++#ifdef CONFIG_MACH_GRX500
++	u8 *buf;
++	dma_addr_t dma;
++	unsigned int dma_len, out_len;
++#endif
+ };
+ 
+ static int safexcel_skcipher_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
+@@ -1625,10 +1631,167 @@
+ 	},
+ };
+ 
++#ifdef CONFIG_MACH_GRX500
++static int safexcel_aead_fallback_crypt(struct aead_request *req,
++					enum safexcel_cipher_direction dir);
++
++static int safexcel_grx500_crypt(struct aead_request *req, enum safexcel_cipher_direction dir)
++{
++	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
++	struct safexcel_cipher_ctx *ctx = crypto_aead_ctx(tfm);
++	struct device *dev = ctx->base.priv->dev;
++	struct safexcel_cipher_req *sreq = aead_request_ctx(req);
++	unsigned int auth = crypto_aead_authsize(tfm);
++	unsigned int in, out;
++	int nents, ret;
++
++	/* Keep each DMA allocation within one page. Empty packets can stall
++	 * EIP97; the synchronous software transform handles these and GSO.
++	 */
++	if (dir == SAFEXCEL_DECRYPT && req->cryptlen < auth)
++		return -EINVAL;
++	if (req->assoclen > PAGE_SIZE || req->cryptlen > PAGE_SIZE - req->assoclen)
++		goto fallback;
++	in = req->assoclen + req->cryptlen;
++	out = dir == SAFEXCEL_ENCRYPT ? in + auth : in - auth;
++	if (!in || out == req->assoclen || out > PAGE_SIZE)
++		goto fallback;
++
++	nents = sg_nents_for_len(req->src, in);
++	sreq->nr_dst = sg_nents_for_len(req->dst, out);
++	if (nents <= 0 || sreq->nr_dst <= 0)
++		return -EINVAL;
++
++	/* MIPS is non-coherent. Isolate unaligned skb tails and fragmented
++	 * tags, and publish plaintext only after the hardware verifies it.
++	 */
++	sreq->dma_len = max(in, out);
++	sreq->out_len = out - req->assoclen;
++	sreq->buf = kmalloc(sreq->dma_len, EIP197_GFP_FLAGS(req->base));
++	if (!sreq->buf)
++		goto fallback;
++	if (sg_copy_to_buffer(req->src, nents, sreq->buf, in) != in) {
++		kfree_sensitive(sreq->buf);
++		return -EINVAL;
++	}
++	sreq->dma = dma_map_single(dev, sreq->buf, sreq->dma_len, DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(dev, sreq->dma)) {
++		kfree_sensitive(sreq->buf);
++		goto fallback;
++	}
++
++	ret = safexcel_queue_req(&req->base, sreq, dir);
++	if (ret == -EINPROGRESS || ret == -EBUSY)
++		return ret;
++	dma_unmap_single(dev, sreq->dma, sreq->dma_len, DMA_BIDIRECTIONAL);
++	kfree_sensitive(sreq->buf);
++	return ret;
++
++fallback:
++	atomic_inc(&ctx->base.priv->ring[ctx->base.ring].fallbacks);
++	return safexcel_aead_fallback_crypt(req, dir);
++}
++
++static int safexcel_grx500_send(struct crypto_async_request *async, int ring,
++				int *commands, int *results)
++{
++	struct aead_request *req = aead_request_cast(async);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(async->tfm);
++	struct safexcel_cipher_req *sreq = aead_request_ctx(req);
++	struct safexcel_crypto_priv *priv = ctx->base.priv;
++	unsigned int in = req->assoclen + req->cryptlen;
++	struct safexcel_command_desc *cd;
++	struct safexcel_result_desc *rd;
++	struct safexcel_token *token;
++	int i;
++
++	cd = safexcel_add_cdesc(priv, ring, true, true, sreq->dma, in, in,
++				ctx->base.ctxr_dma, &token);
++	if (IS_ERR(cd))
++		return PTR_ERR(cd);
++	rd = safexcel_add_rdesc(priv, ring, true, true, sreq->dma + req->assoclen,
++				sreq->out_len);
++	if (IS_ERR(rd)) {
++		safexcel_ring_rollback_wptr(priv, &priv->ring[ring].cdr);
++		return PTR_ERR(rd);
++	}
++
++	/* Use the upstream GCM program. EIP202 fetches control words and IV
++	 * via the additional token pointer after the six-word descriptor.
++	 * The IV is a byte string packed least significant byte first.
++	 */
++	static_assert(EIP97_TOKEN_PREFIX + 7 <= EIP197_MAX_TOKENS);
++	safexcel_context_control(ctx, async, sreq, cd);
++	safexcel_aead_token(ctx, req->iv, cd, token + EIP97_TOKEN_PREFIX,
++			    sreq->direction, req->cryptlen, req->assoclen,
++			    crypto_aead_authsize(crypto_aead_reqtfm(req)));
++	for (i = 0; i < EIP197_EMB_TOKENS; i++)
++		cd->control_data.token[i] = swab32(cd->control_data.token[i]);
++	memcpy(token, (u8 *)cd + EIP97_CD_WORDS * sizeof(u32),
++	       EIP97_TOKEN_PREFIX * sizeof(u32));
++	cd->additional_cdata_size += EIP97_TOKEN_PREFIX;
++	safexcel_rdr_req_set(priv, ring, rd, async);
++	*commands = 1;
++	*results = 1;
++	return 0;
++}
++
++static int safexcel_grx500_result(struct safexcel_crypto_priv *priv, int ring,
++				  struct crypto_async_request *async,
++				  bool *should_complete, int *ret)
++{
++	struct aead_request *req = aead_request_cast(async);
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(async->tfm);
++	struct safexcel_cipher_req *sreq = aead_request_ctx(req);
++	struct safexcel_ring *r = &priv->ring[ring];
++	struct safexcel_result_desc *rd;
++	struct result_data_desc *token;
++	u32 id;
++
++	/* The EIP202 processed count can precede the result DMA write.
++	 * Retain ownership on timeout; never recycle a live DMA mapping.
++	 */
++	token = r->rdr.read + r->rdr.shoffset;
++	if (read_poll_timeout(READ_ONCE, id, (id & 0xffff) == EIP97_RESULT_DONE,
++			      5, 1000, false, token->application_id)) {
++		r->errors++;
++		return -ETIMEDOUT;
++	}
++	dma_rmb();
++	rd = safexcel_ring_next_rptr(priv, &r->rdr);
++	if (IS_ERR(rd))
++		return PTR_ERR(rd);
++	*ret = safexcel_rdesc_check_errors(priv, rd);
++	if (!*ret && (!rd->first_seg || !rd->last_seg ||
++		      rd->particle_size != sreq->out_len || token->packet_length != sreq->out_len))
++		*ret = -EIO;
++	safexcel_complete(priv, ring);
++	dma_unmap_single(priv->dev, sreq->dma, sreq->dma_len, DMA_BIDIRECTIONAL);
++	if (!*ret && sg_pcopy_from_buffer(req->dst, sreq->nr_dst,
++					  sreq->buf + req->assoclen, sreq->out_len,
++					  req->assoclen) != sreq->out_len)
++		*ret = -EIO;
++	if (*ret == -EBADMSG)
++		r->auth_failures++;
++	else if (*ret)
++		r->errors++;
++	else if (ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP)
++		r->rfc4106_ok++;
++	else
++		r->gcm_ok++;
++	kfree_sensitive(sreq->buf);
++	*should_complete = true;
++	return 1;
++}
++#endif
++
+ static int safexcel_aead_encrypt(struct aead_request *req)
+ {
+ 	struct safexcel_cipher_req *creq = aead_request_ctx(req);
+ 
++#ifdef CONFIG_MACH_GRX500
++	return safexcel_grx500_crypt(req, SAFEXCEL_ENCRYPT);
++#endif
+ 	return safexcel_queue_req(&req->base, creq, SAFEXCEL_ENCRYPT);
+ }
+ 
+@@ -1636,6 +1799,9 @@
+ {
+ 	struct safexcel_cipher_req *creq = aead_request_ctx(req);
+ 
++#ifdef CONFIG_MACH_GRX500
++	return safexcel_grx500_crypt(req, SAFEXCEL_DECRYPT);
++#endif
+ 	return safexcel_queue_req(&req->base, creq, SAFEXCEL_DECRYPT);
+ }
+ 
+@@ -2511,6 +2677,15 @@
+ 	u32 hashkey[AES_BLOCK_SIZE >> 2];
+ 	int ret, i;
+ 
++	if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++		unsigned int salt = ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP ?
++				    CTR_RFC3686_NONCE_SIZE : 0;
++
++		ret = crypto_aead_setkey(ctx->fback, key, len + salt);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = aes_expandkey(&aes, key, len);
+ 	if (ret) {
+ 		memzero_explicit(&aes, sizeof(aes));
+@@ -2547,16 +2722,42 @@
+ 	for (i = 0; i < AES_BLOCK_SIZE / sizeof(u32); i++)
+ 		ctx->base.ipad.be[i] = cpu_to_be32(hashkey[i]);
+ 
++	if (IS_ENABLED(CONFIG_MACH_GRX500)) {
++		/* Native words: key bytes LSB first, GHASH bytes MSB first.
++		 * Populate once at setkey, before concurrent packet submission.
++		 */
++		memcpy(ctx->base.ctxr->data, aes.key_enc, len);
++		memcpy(ctx->base.ctxr->data + len / sizeof(u32), hashkey, sizeof(hashkey));
++	}
++
+ 	memzero_explicit(hashkey, AES_BLOCK_SIZE);
+ 	memzero_explicit(&aes, sizeof(aes));
+ 	return 0;
+ }
+ 
++static int safexcel_aead_fallback_cra_init(struct crypto_tfm *tfm);
++
+ static int safexcel_aead_gcm_cra_init(struct crypto_tfm *tfm)
+ {
+ 	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++#ifdef CONFIG_MACH_GRX500
++	int ret = safexcel_aead_fallback_cra_init(tfm);
++
++	if (ret)
++		return ret;
++	ctx->base.ctxr = dma_pool_zalloc(ctx->base.priv->context_pool, GFP_KERNEL,
++					 &ctx->base.ctxr_dma);
++	if (!ctx->base.ctxr) {
++		crypto_free_aead(ctx->fback);
++		return -ENOMEM;
++	}
++	ctx->base.ring = safexcel_select_ring(ctx->base.priv);
++	ctx->base.send = safexcel_grx500_send;
++	ctx->base.handle_result = safexcel_grx500_result;
++#else
+ 	safexcel_aead_cra_init(tfm);
++#endif
+ 	ctx->hash_alg = CONTEXT_CONTROL_CRYPTO_ALG_GHASH;
+ 	ctx->state_sz = GHASH_BLOCK_SIZE;
+ 	ctx->xcm = EIP197_XCM_MODE_GCM;
+@@ -2567,15 +2768,27 @@
+ 
+ static void safexcel_aead_gcm_cra_exit(struct crypto_tfm *tfm)
+ {
++	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
++
++	if (IS_ENABLED(CONFIG_MACH_GRX500))
++		crypto_free_aead(ctx->fback);
+ 	safexcel_aead_cra_exit(tfm);
+ }
+ 
+ static int safexcel_aead_gcm_setauthsize(struct crypto_aead *tfm,
+ 					 unsigned int authsize)
+ {
++	struct safexcel_cipher_ctx *ctx = crypto_aead_ctx(tfm);
++
++	if (IS_ENABLED(CONFIG_MACH_GRX500))
++		return crypto_aead_setauthsize(ctx->fback, authsize);
+ 	return crypto_gcm_check_authsize(authsize);
+ }
+ 
++#define SAFEXCEL_GCM_FLAGS (CRYPTO_ALG_ASYNC | CRYPTO_ALG_ALLOCATES_MEMORY | \
++			    CRYPTO_ALG_KERN_DRIVER_ONLY | \
++			    (IS_ENABLED(CONFIG_MACH_GRX500) ? CRYPTO_ALG_NEED_FALLBACK : 0))
++
+ struct safexcel_alg_template safexcel_alg_gcm = {
+ 	.type = SAFEXCEL_ALG_TYPE_AEAD,
+ 	.algo_mask = SAFEXCEL_ALG_AES | SAFEXCEL_ALG_GHASH,
+@@ -2590,9 +2803,7 @@
+ 			.cra_name = "gcm(aes)",
+ 			.cra_driver_name = "safexcel-gcm-aes",
+ 			.cra_priority = SAFEXCEL_CRA_PRIORITY,
+-			.cra_flags = CRYPTO_ALG_ASYNC |
+-				     CRYPTO_ALG_ALLOCATES_MEMORY |
+-				     CRYPTO_ALG_KERN_DRIVER_ONLY,
++			.cra_flags = SAFEXCEL_GCM_FLAGS,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct safexcel_cipher_ctx),
+ 			.cra_alignmask = 0,
+@@ -3411,7 +3622,9 @@
+ 	struct safexcel_cipher_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
+ 	/* last 4 bytes of key are the nonce! */
+-	ctx->nonce = *(u32 *)(key + len - CTR_RFC3686_NONCE_SIZE);
++	if (len < CTR_RFC3686_NONCE_SIZE)
++		return -EINVAL;
++	ctx->nonce = get_unaligned((const u32 *)(key + len - CTR_RFC3686_NONCE_SIZE));
+ 
+ 	len -= CTR_RFC3686_NONCE_SIZE;
+ 	return safexcel_aead_gcm_setkey(ctfm, key, len);
+@@ -3420,6 +3633,10 @@
+ static int safexcel_rfc4106_gcm_setauthsize(struct crypto_aead *tfm,
+ 					    unsigned int authsize)
+ {
++	struct safexcel_cipher_ctx *ctx = crypto_aead_ctx(tfm);
++
++	if (IS_ENABLED(CONFIG_MACH_GRX500))
++		return crypto_aead_setauthsize(ctx->fback, authsize);
+ 	return crypto_rfc4106_check_authsize(authsize);
+ }
+ 
+@@ -3460,9 +3677,7 @@
+ 			.cra_name = "rfc4106(gcm(aes))",
+ 			.cra_driver_name = "safexcel-rfc4106-gcm-aes",
+ 			.cra_priority = SAFEXCEL_CRA_PRIORITY,
+-			.cra_flags = CRYPTO_ALG_ASYNC |
+-				     CRYPTO_ALG_ALLOCATES_MEMORY |
+-				     CRYPTO_ALG_KERN_DRIVER_ONLY,
++			.cra_flags = SAFEXCEL_GCM_FLAGS,
+ 			.cra_blocksize = 1,
+ 			.cra_ctxsize = sizeof(struct safexcel_cipher_ctx),
+ 			.cra_alignmask = 0,

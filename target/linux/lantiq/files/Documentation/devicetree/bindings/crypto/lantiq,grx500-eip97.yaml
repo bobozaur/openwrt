@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/crypto/lantiq,grx500-eip97.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Lantiq GRX500 SafeXcel EIP97 cryptographic accelerator
+
+maintainers:
+  - OpenWrt Development List <openwrt-devel@lists.openwrt.org>
+
+description: |
+  The GRX500 integration has native big-endian registers, 32-bit DMA
+  descriptors and two ring interrupt outputs routed to the MIPS GIC.
+
+properties:
+  compatible:
+    const: lantiq,grx500-eip97
+  reg:
+    maxItems: 1
+  clocks:
+    maxItems: 1
+  interrupts:
+    items:
+      - description: Global interrupt controller
+      - description: Ring 0 interrupt controller
+      - description: Ring 1 interrupt controller
+  interrupt-names:
+    items:
+      - const: global
+      - const: ring0
+      - const: ring1
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - interrupts
+  - interrupt-names
+
+additionalProperties: false
