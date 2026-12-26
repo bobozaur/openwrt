@@ -1,0 +1,86 @@
+Subject: [PATCH] netfilter: flowtable: account final hardware deltas at full width
+
+A connection can close before the first stats request, or between two
+polls. Allow a driver to report its outstanding packet and byte deltas
+when removing the rule. Account them in the same place as periodic polls
+when the flowtable requests counters. No extra hardware query is needed.
+
+The flow statistics and conntrack counters are both 64-bit, but passing
+the deltas through nf_ct_acct_add() truncates large samples. Share a wide
+helper with the existing exported interface and leave its ABI intact.
+
+Upstream-Status: Pending
+---
+--- a/include/net/netfilter/nf_conntrack_acct.h
++++ b/include/net/netfilter/nf_conntrack_acct.h
+@@ -65,6 +65,17 @@
+ #endif
+ }
+ 
++static inline void nf_ct_acct_add64(struct nf_conn *ct, u32 dir,
++				    u64 packets, u64 bytes)
++{
++	struct nf_conn_acct *acct = nf_conn_acct_find(ct);
++
++	if (acct) {
++		atomic64_add(packets, &acct->counter[dir].packets);
++		atomic64_add(bytes, &acct->counter[dir].bytes);
++	}
++}
++
+ void nf_ct_acct_add(struct nf_conn *ct, u32 dir, unsigned int packets,
+ 		    unsigned int bytes);
+ 
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -920,15 +920,7 @@
+ void nf_ct_acct_add(struct nf_conn *ct, u32 dir, unsigned int packets,
+ 		    unsigned int bytes)
+ {
+-	struct nf_conn_acct *acct;
+-
+-	acct = nf_conn_acct_find(ct);
+-	if (acct) {
+-		struct nf_conn_counter *counter = acct->counter;
+-
+-		atomic64_add(packets, &counter[dir].packets);
+-		atomic64_add(bytes, &counter[dir].bytes);
+-	}
++	nf_ct_acct_add64(ct, dir, packets, bytes);
+ }
+ EXPORT_SYMBOL_GPL(nf_ct_acct_add);
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -963,6 +963,13 @@
+ 	if (cmd == FLOW_CLS_STATS)
+ 		memcpy(stats, &cls_flow.stats, sizeof(*stats));
+ 
++	/* A driver can return the remaining delta on deletion, even when
++	 * a short-lived connection never reached its first stats poll.
++	 */
++	if ((cmd == FLOW_CLS_STATS || cmd == FLOW_CLS_DESTROY) &&
++	    (flowtable->flags & NF_FLOWTABLE_COUNTER) && cls_flow.stats.pkts)
++		nf_ct_acct_add64(flow->ct, dir, cls_flow.stats.pkts, cls_flow.stats.bytes);
++
+ 	return i;
+ }
+ 
+@@ -1052,17 +1059,6 @@
+ 	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
+ 	offload->flow->timeout = max_t(u64, offload->flow->timeout,
+ 				       lastused + flow_offload_get_timeout(offload->flow));
+-
+-	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
+-		if (stats[0].pkts)
+-			nf_ct_acct_add(offload->flow->ct,
+-				       FLOW_OFFLOAD_DIR_ORIGINAL,
+-				       stats[0].pkts, stats[0].bytes);
+-		if (stats[1].pkts)
+-			nf_ct_acct_add(offload->flow->ct,
+-				       FLOW_OFFLOAD_DIR_REPLY,
+-				       stats[1].pkts, stats[1].bytes);
+-	}
+ }
+ 
+ static void flow_offload_work_handler(struct work_struct *work)

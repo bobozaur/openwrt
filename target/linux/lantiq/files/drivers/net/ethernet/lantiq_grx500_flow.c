@@ -1196,8 +1196,12 @@ static void gf_invalidate_locked(struct grx500_flow *f, bool domains)
 	/* Both directions and all held topology references retire together.
 	 * Keep cookie statistics until the flowtable's ordinary DESTROY call.
 	 */
-	list_for_each_entry(entry, &f->entries, list)
-		gf_retire(f, entry);
+	list_for_each_entry(entry, &f->entries, list) {
+		if (!f->active)
+			break;
+		if (entry->hardware_valid)
+			gf_retire(f, entry);
+	}
 	if (!domains)
 		return;
 	for (i = 0; i < GF_DOMAINS; i++) {
@@ -1320,12 +1324,33 @@ static bool gf_domain_current(struct grx500_flow *f, struct grx500_flow_domain *
 		ether_addr_equal(logical->dev_addr, domain->mac);
 }
 
+static bool gf_topology_affected(struct grx500_flow *f, struct net_device *dev,
+				 struct net_device *upper)
+{
+	struct grx500_flow_path *path;
+	unsigned int i;
+
+	lockdep_assert_held(&f->lock);
+	for (i = 0; i < GF_DOMAINS; i++)
+		if (gf_domain_affected(&f->domains[i], dev, upper))
+			return true;
+
+	/* Retired cookies only carry counters. The mutex pins the list of
+	 * paths that can still depend on this topology.
+	 */
+	list_for_each_entry(path, &f->paths, list)
+		if (path->ingress == dev || path->egress == dev ||
+		    path->ingress == upper || path->egress == upper ||
+		    netdev_master_upper_dev_get_rcu(dev) == path->egress ||
+		    netdev_master_upper_dev_get_rcu(path->ingress) == dev)
+			return true;
+	return false;
+}
+
 static int gf_netdev_event(struct notifier_block *nb, unsigned long event, void *data)
 {
 	struct grx500_flow *f = container_of(nb, struct grx500_flow, netdev_nb);
 	struct net_device *dev = netdev_notifier_info_to_dev(data), *upper = NULL;
-	struct grx500_flow_entry *entry;
-	struct grx500_flow_path *path;
 	bool relevant = false;
 	unsigned int i;
 	int ret;
@@ -1361,17 +1386,7 @@ static int gf_netdev_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	mutex_lock(&f->lock);
 	rcu_read_lock();
-	for (i = 0; i < GF_DOMAINS; i++)
-		if (gf_domain_affected(&f->domains[i], dev, upper))
-			relevant = true;
-	list_for_each_entry(entry, &f->entries, list) {
-		path = rcu_dereference_protected(entry->path, lockdep_is_held(&f->lock));
-		if (path && (path->ingress == dev || path->egress == dev ||
-			     path->ingress == upper || path->egress == upper ||
-			     netdev_master_upper_dev_get_rcu(dev) == path->egress ||
-			     netdev_master_upper_dev_get_rcu(path->ingress) == dev))
-			relevant = true;
-	}
+	relevant = relevant || gf_topology_affected(f, dev, upper);
 	rcu_read_unlock();
 	if (!relevant) {
 		mutex_unlock(&f->lock);
@@ -1617,11 +1632,39 @@ free:
 	return ret;
 }
 
-static int gf_remove_entry(struct grx500_flow *f, struct grx500_flow_entry *entry)
+static void gf_update_stats(struct grx500_flow *f, struct grx500_flow_entry *entry,
+			    struct flow_stats *stats)
+{
+	unsigned long lastused;
+	unsigned int start;
+	u64 packets, bytes;
+
+	lockdep_assert_held(&f->lock);
+	do {
+		start = u64_stats_fetch_begin(&f->return_sync);
+		packets = u64_stats_read(&entry->packets);
+		bytes = u64_stats_read(&entry->bytes);
+		lastused = READ_ONCE(entry->lastused);
+	} while (u64_stats_fetch_retry(&f->return_sync, start));
+
+	flow_stats_update(stats, bytes - entry->reported_bytes,
+			  packets - entry->reported_packets, 0, lastused,
+			  FLOW_ACTION_HW_STATS_DELAYED);
+	entry->reported_bytes = bytes;
+	entry->reported_packets = packets;
+}
+
+static int gf_remove_entry(struct grx500_flow *f, struct grx500_flow_entry *entry,
+			   struct flow_stats *stats)
 {
 	int ret;
 
 	ret = gf_retire(f, entry);
+	/* Report completed returns after closing the path. Don't wait for
+	 * a grace period per direction to catch an in-flight transmission.
+	 */
+	if (stats)
+		gf_update_stats(f, entry, stats);
 	if (ret)
 		return ret;
 	rhashtable_remove_fast(&f->cookies, &entry->node, grx500_flow_hash_params);
@@ -1630,50 +1673,12 @@ static int gf_remove_entry(struct grx500_flow *f, struct grx500_flow_entry *entr
 	return 0;
 }
 
-static int gf_destroy_entry(struct grx500_flow *f,
-			    struct grx500_flow_binding *binding,
-			    struct flow_cls_offload *cls)
-{
-	struct grx500_flow_entry *entry;
-
-	entry = rhashtable_lookup_fast(&f->cookies, &cls->cookie, grx500_flow_hash_params);
-	if (!entry || entry->binding != binding)
-		return -ENOENT;
-	return gf_remove_entry(f, entry);
-}
-
-static int gf_stats(struct grx500_flow *f, struct grx500_flow_binding *binding,
-		    struct flow_cls_offload *cls)
-{
-	struct grx500_flow_entry *entry;
-	unsigned long lastused;
-	unsigned int start;
-	u64 packets, bytes;
-
-	lockdep_assert_held(&f->lock);
-	entry = rhashtable_lookup_fast(&f->cookies, &cls->cookie, grx500_flow_hash_params);
-	if (!entry || entry->binding != binding)
-		return -ENOENT;
-	do {
-		start = u64_stats_fetch_begin(&f->return_sync);
-		packets = u64_stats_read(&entry->packets);
-		bytes = u64_stats_read(&entry->bytes);
-		lastused = READ_ONCE(entry->lastused);
-	} while (u64_stats_fetch_retry(&f->return_sync, start));
-
-	flow_stats_update(&cls->stats, bytes - entry->reported_bytes,
-			  packets - entry->reported_packets, 0, lastused,
-			  FLOW_ACTION_HW_STATS_DELAYED);
-	entry->reported_bytes = bytes;
-	entry->reported_packets = packets;
-	return 0;
-}
-
 static int gf_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
 	struct grx500_flow_binding *binding = cb_priv;
 	struct grx500_flow *f = binding->flow;
 	struct flow_cls_offload *cls = type_data;
+	struct grx500_flow_entry *entry;
 	int ret;
 
 	if (type != TC_SETUP_CLSFLOWER)
@@ -1689,10 +1694,17 @@ static int gf_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 			f->add_rejected++;
 		break;
 	case FLOW_CLS_DESTROY:
-		ret = gf_destroy_entry(f, binding, cls);
-		break;
 	case FLOW_CLS_STATS:
-		ret = gf_stats(f, binding, cls);
+		entry = rhashtable_lookup_fast(&f->cookies, &cls->cookie,
+					       grx500_flow_hash_params);
+		if (!entry || entry->binding != binding) {
+			ret = -ENOENT;
+		} else if (cls->command == FLOW_CLS_DESTROY) {
+			ret = gf_remove_entry(f, entry, &cls->stats);
+		} else {
+			gf_update_stats(f, entry, &cls->stats);
+			ret = 0;
+		}
 		break;
 	default:
 		ret = -EOPNOTSUPP;
@@ -1773,7 +1785,7 @@ int grx500_flow_setup_tc(struct grx500_flow *f, enum tc_setup_type type,
 				/* A failed table retirement retains the resource and its
 				 * binding reference under the existing faulted gate.
 				 */
-				gf_remove_entry(f, entry);
+				gf_remove_entry(f, entry, NULL);
 			}
 			flow_block_cb_remove(block, offload);
 			list_del(&block->driver_list);

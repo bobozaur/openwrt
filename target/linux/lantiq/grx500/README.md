@@ -64,6 +64,10 @@ engine. Check `pae_capacity_fallbacks`, `pae_stale_returns` and
 `pae_table_failures` alongside throughput, latency under load and CPU use.
 Test both directions and check shaping, accounting and policy routing before
 keeping offload enabled. Keep the same policy and endpoints for comparisons.
+Compare short transfers as well as long ones. With flowtable counters enabled,
+the driver reports completed returns at each poll and when removing a rule.
+Packets still in flight at the last sample, device unbinds and connections
+already removed from conntrack can leave gaps in traffic accounting.
 
 WAVE600 uses the Linux wireless data path. Its vendor fastpath requires a
 separate DirectConnect integration. The current driver rejects nonzero
