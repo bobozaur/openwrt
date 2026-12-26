@@ -1,0 +1,75 @@
+Subject: [PATCH] wave: publish station GRO queues with RCU
+
+GRO cells already use per-CPU queues. Avoid serializing all station
+receivers on one lock. Keep bottom halves disabled through the handoff,
+withdraw the pointer before synchronize_net() and destroy the queues
+only after earlier readers have left. AP and EAPOL delivery are unchanged.
+
+--- a/wireless/driver/linux/mtlk_df_user.c
++++ b/wireless/driver/linux/mtlk_df_user.c
+@@ -230,8 +230,7 @@
+   struct list_head ap_vlans; /* RTNL and owning wiphy lock */
+   spinlock_t ap_vlan_lock;
+   struct gro_cells   rx_gro;
+-  spinlock_t         rx_gro_lock;
+-  bool               rx_gro_accepting;
++  struct gro_cells __rcu *active_gro;
+   char   name[IFNAMSIZ];
+   BOOL   frame_registered[FRAME_SUBTYPE_SIZE];
+   unsigned  destructor_flags;
+@@ -6103,18 +6102,20 @@
+   if (mtlk_vap_is_ap(mtlk_df_get_vap_handle(df))) {
+     res = netif_rx(nbuf);
+   } else {
+-    /* gro_cells uses a per-CPU queue: the receive handoff and stop gate
+-     * share the network softirq lifetime. EAPOL keeps its separate path.
+-     */
+-    spin_lock_bh(&df_user->rx_gro_lock);
+-    if (likely(df_user->rx_gro_accepting)) {
+-      res = gro_cells_receive(&df_user->rx_gro, nbuf);
++    struct gro_cells *gro;
++
++    /* Each CPU owns its GRO queue. Keep bottom halves disabled through
++     * the handoff and let synchronize_net() drain readers on removal. */
++    rcu_read_lock_bh();
++    gro = rcu_dereference_bh(df_user->active_gro);
++    if (likely(gro)) {
++      res = gro_cells_receive(gro, nbuf);
+     } else {
+       dev_core_stats_rx_dropped_inc(nbuf->dev);
+       dev_kfree_skb_any(nbuf);
+       res = NET_RX_DROP;
+     }
+-    spin_unlock_bh(&df_user->rx_gro_lock);
++    rcu_read_unlock_bh();
+   }
+ 
+   if(NET_RX_SUCCESS != res) {
+@@ -9753,7 +9754,7 @@
+    */
+   if (gro_cells_init(&df_user->rx_gro, df_user->ndev))
+     return MTLK_ERR_NO_MEM;
+-  WRITE_ONCE(df_user->rx_gro_accepting, true);
++  rcu_assign_pointer(df_user->active_gro, &df_user->rx_gro);
+   return MTLK_ERR_OK;
+ }
+ 
+@@ -9762,9 +9763,7 @@
+ {
+   if (mtlk_vap_is_ap(mtlk_df_get_vap_handle(df_user->df)))
+     return;
+-  spin_lock_bh(&df_user->rx_gro_lock);
+-  df_user->rx_gro_accepting = false;
+-  spin_unlock_bh(&df_user->rx_gro_lock);
++  RCU_INIT_POINTER(df_user->active_gro, NULL);
+   synchronize_net();
+   gro_cells_destroy(&df_user->rx_gro);
+ }
+@@ -10186,7 +10185,6 @@
+   INIT_LIST_HEAD(&df_user->tx_queue.node);
+   INIT_LIST_HEAD(&df_user->ap_vlans);
+   spin_lock_init(&df_user->ap_vlan_lock);
+-  spin_lock_init(&df_user->rx_gro_lock);
+   spin_lock_init(&df_user->assoc_lock);
+   spin_lock_init(&df_user->channel_notify_lock);
+   wiphy_work_init(&df_user->channel_notify_work, wave_df_channel_notify_work);
