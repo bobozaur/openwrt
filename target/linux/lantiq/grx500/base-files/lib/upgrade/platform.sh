@@ -3,7 +3,7 @@
 . /lib/functions/ax50.sh
 
 REQUIRE_IMAGE_METADATA=1
-RAMFS_COPY_BIN='mktemp'
+RAMFS_COPY_BIN='mktemp fsync'
 
 AX50_IMAGE_DIR=sysupgrade-tplink_archer-ax50-v1
 
@@ -130,7 +130,7 @@ ax50_initial_install_cleanup() {
 }
 
 ax50_initial_install() {
-	local dir id created_a=0 created_b=0 dev_a= dev_b= selection_attempted=0
+	local dir id created_a=0 created_b=0 dev_a='' dev_b='' selection_attempted=0
 	ax50_is_initial_install && [ "$(board_name)" = tplink,archer-ax50-v1 ] &&
 		[ -z "$UPGRADE_BACKUP" ] && ax50_check_initial_layout &&
 		ax50_check_initial_bootenv || return 1
@@ -161,6 +161,7 @@ ax50_initial_install() {
 		# native UBIFS mount creates only this explicitly allocated filesystem.
 		mkdir "$dir/overlay"
 		mount -t ubifs ubi0:ax50_overlayB "$dir/overlay"
+		fsync "$dir/overlay"
 		sync
 		umount "$dir/overlay"
 		ax50_check_layout
@@ -202,8 +203,11 @@ ax50_upgrade() {
 		mkdir "$dir/overlay"
 		mount -t ubifs "ubi0:ax50_overlay$target" "$dir/overlay"
 		if [ -n "$UPGRADE_BACKUP" ]; then
-			cp "$UPGRADE_BACKUP" "$dir/overlay/sysupgrade.tgz"
+			# Check writeback on the descriptor that wrote the backup.
+			umask 077
+			dd if="$UPGRADE_BACKUP" of="$dir/overlay/sysupgrade.tgz" bs=64k conv=fsync
 		fi
+		fsync "$dir/overlay"
 		sync
 		umount "$dir/overlay"
 		ax50_select_bank "$target" trial
