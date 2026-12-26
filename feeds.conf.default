@@ -1,4 +1,4 @@
-src-git packages https://github.com/bobozaur/packages.git^6fdc7422533827cfb007537bf45919f0be528220
+src-git packages https://github.com/bobozaur/packages.git^83be74656b56534e979e5a2e4c2595f618a80fd8
 src-git luci https://github.com/bobozaur/luci.git^8c8c474bc0c3edb7616a0bd902d33b202587e628
 src-git routing https://git.openwrt.org/feed/routing.git^4b9891b9136259f93294a424507ed24c5e8c1cbd
 src-git telephony https://git.openwrt.org/feed/telephony.git^5d68d53c160a325ea9d03fce393e051573bcc736

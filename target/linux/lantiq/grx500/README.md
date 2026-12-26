@@ -116,6 +116,12 @@ image with `kmod-crypto-hw-eip97-grx500`, full kernel crypto self-tests,
 OpenVPN DCO, IPv4/IPv6 IPsec and `ip-full`. Selecting SquashFS makes this
 module unavailable, including for combined RAM and flash builds. The module
 has no autoload entry and requires no EIP197 firmware.
+
+Use the pinned packages feed. Its `ovpn-backports` keeps asynchronous
+Crypto API callbacks on GRX500. The earlier EIP197 restriction also excluded
+EIP97 from OpenVPN even when the kernel registered the driver. Other
+SafeXcel platforms retain their existing restriction.
+
 **Hardware validation is pending.**
 Use a spare AX50 v1 with local serial access and a recovery plan. A DMA or
 interrupt fault can hang a request or require a power cycle.
@@ -167,10 +173,12 @@ during negative self-tests. Check `errors` and the kernel log for DMA,
 timeout or length failures. Do not start a tunnel if the tests fail,
 remain unknown, or produce no hardware completions.
 
-Recreate one tunnel at a time after loading the module. Confirm DCO or
-ESP and AES-GCM negotiation, then check the corresponding completion
-deltas in isolation. Compare both directions, short packets and MTU-sized
-packets with the same peer, cipher, shaping and routing policy. Record
+Recreate one tunnel at a time after loading the module. Existing sessions
+can keep their software transforms. Confirm DCO or ESP and AES-GCM
+negotiation, then check that `gcm_ok` increases for OpenVPN or `rfc4106_ok`
+increases for ESP while carrying traffic in isolation. Compare short and
+MTU-sized packets in both directions. Use the same peer, cipher, shaping
+and routing policy for each comparison. Record
 throughput, CPU per core, latency and loss. Verify rekey, bad-tag rejection,
 simultaneous traffic, repeated load/unload with idle tunnels removed, and
 recovery from a stalled ring before considering production use. WireGuard
