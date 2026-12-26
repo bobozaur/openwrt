@@ -1,0 +1,32 @@
+--- a/src/ndp.c
++++ b/src/ndp.c
+@@ -319,25 +319,20 @@
+ static int ndp_activate(struct interface *iface)
+ {
+ 	struct ndp_runtime *runtime = ndp_runtime_find(iface);
+-	struct odhcpd_ipaddr *addrs = NULL;
+-	ssize_t count = netlink_get_interface_addrs(iface->ifindex, true, &addrs);
+ 
+-	if (count < 0)
+-		return -1;
+ 	if (!runtime) {
+ 		runtime = calloc(1, sizeof(*runtime));
+-		if (!runtime) {
+-			free(addrs);
++		if (!runtime)
+ 			return -1;
+-		}
+ 		runtime->iface = iface;
+ 		runtime->ifindex = iface->ifindex;
+ 		list_add_tail(&runtime->head, &ndp_runtimes);
+ 	}
+ 	runtime->learn_routes = iface->learn_routes;
+ 
+-	ndp_sync_addresses(runtime, addrs, count);
+-	free(addrs);
++	/* Netlink seeds this snapshot before activation and retries a failed
++	 * dump. Keep the relay active to receive NETEV_ADDR6LIST_CHANGE. */
++	ndp_sync_addresses(runtime, iface->addr6, iface->addr6_len);
+ 
+ 	ndp_reconcile();
+ 	return 0;
