@@ -27,6 +27,8 @@
 #define GRX500_UNAWARE_VID 4094
 #define GRX500_BRIDGE_FID 1
 #define GRX500_NUM_RULES	41
+#define GRX500_SW_BR_FLAGS	(BR_HAIRPIN_MODE | BR_ISOLATED | BR_PORT_LOCKED | \
+				 BR_PORT_MAB)
 #define BM_RAM_VAL(i)	(0x043 - (i))
 #define BM_RAM_ADDR	0x044
 #define BM_RAM_CTRL	0x045
@@ -807,11 +809,9 @@ static int grx500_bridge_join(struct dsa_switch *ds, int port,
 {
 	struct grx500_switch *sw = ds->priv;
 	struct net_device *user = dsa_to_port(ds, port)->user;
-	unsigned long unsupported = BR_HAIRPIN_MODE | BR_ISOLATED |
-				    BR_PORT_LOCKED | BR_PORT_MAB;
 	clock_t ageing_clock;
 	u16 proto;
-	int flag, ret = -EOPNOTSUPP;
+	int ret = -EOPNOTSUPP;
 
 	*tx_fwd_offload = false;
 	mutex_lock(&sw->pce_lock);
@@ -827,10 +827,8 @@ static int grx500_bridge_join(struct dsa_switch *ds, int port,
 		goto out;
 	if (br_vlan_get_proto(bridge.dev, &proto) || proto != ETH_P_8021Q)
 		goto out;
-	for_each_set_bit(flag, &unsupported, BITS_PER_LONG) {
-		if (br_port_flag_is_set(user, BIT(flag)))
-			goto out;
-	}
+	if (br_port_flag_is_set(user, GRX500_SW_BR_FLAGS))
+		goto out;
 	if (!sw->bridge_ports) {
 		ageing_clock = br_get_ageing_time(bridge.dev);
 		sw->ageing_time = jiffies_to_msecs(clock_t_to_jiffies(ageing_clock));
@@ -891,10 +889,12 @@ static void grx500_stp_state_set(struct dsa_switch *ds, int port, u8 state)
 	struct grx500_switch *sw = ds->priv;
 
 	mutex_lock(&sw->pce_lock);
-	if (sw->invalidate_flows)
-		sw->invalidate_flows(sw->flow_owner);
-	sw->ports[port].stp = state;
-	grx500_port_config(sw, port);
+	if (sw->ports[port].stp != state) {
+		if (sw->invalidate_flows)
+			sw->invalidate_flows(sw->flow_owner);
+		sw->ports[port].stp = state;
+		grx500_port_config(sw, port);
+	}
 	mutex_unlock(&sw->pce_lock);
 }
 
@@ -960,25 +960,29 @@ static int grx500_bridge_flags(struct dsa_switch *ds, int port,
 			       struct netlink_ext_ack *extack)
 {
 	struct grx500_switch *sw = ds->priv;
-	unsigned long software_flags = BR_HAIRPIN_MODE | BR_ISOLATED |
-				       BR_PORT_LOCKED | BR_PORT_MAB;
+	struct grx500_port *p = &sw->ports[port];
+	bool learning = flags.val & BR_LEARNING;
+	bool changed, offloaded;
 	int ret = 0;
 
 	mutex_lock(&sw->pce_lock);
-	if (sw->invalidate_flows)
-		sw->invalidate_flows(sw->flow_owner);
-	if (flags.mask & BR_LEARNING)
-		sw->ports[port].learning = !!(flags.val & BR_LEARNING);
-	if (!grx500_port_offloaded(sw, port))
+	/* DSA replays flags individually after join. Linux owns all flooding
+	 * and multicast conversion, so those flags need no PCE or PAE update.
+	 */
+	changed = (flags.mask & BR_LEARNING) && p->learning != learning;
+	if (!changed && !(flags.mask & GRX500_SW_BR_FLAGS))
 		goto out;
-	if (flags.val & flags.mask & software_flags) {
+	offloaded = grx500_port_offloaded(sw, port);
+	if (changed)
+		p->learning = learning;
+	if (offloaded && (flags.val & flags.mask & GRX500_SW_BR_FLAGS)) {
 		ret = grx500_software(sw, "unsupported bridge port flags");
 		goto out;
 	}
-	/* Flood controls and multicast-to-unicast are applied by Linux because
-	 * unknown unicast and all groups have no autonomous physical copies.
-	 */
-	grx500_port_config(sw, port);
+	if (sw->invalidate_flows)
+		sw->invalidate_flows(sw->flow_owner);
+	if (offloaded && changed)
+		grx500_port_config(sw, port);
 out:
 	mutex_unlock(&sw->pce_lock);
 	return ret;
@@ -991,10 +995,10 @@ static int grx500_vlan_filtering(struct dsa_switch *ds, int port, bool enabled,
 	int ret = 0;
 
 	mutex_lock(&sw->pce_lock);
-	if (sw->invalidate_flows)
-		sw->invalidate_flows(sw->flow_owner);
 	if (grx500_port_offloaded(sw, port) && enabled)
 		ret = grx500_software(sw, "bridge VLAN mode changed");
+	else if (sw->invalidate_flows)
+		sw->invalidate_flows(sw->flow_owner);
 	mutex_unlock(&sw->pce_lock);
 	return ret;
 }
