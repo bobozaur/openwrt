@@ -108,6 +108,13 @@ with serial logging and a recovery path before enabling it in service.
 Verify tunnel setup, two-way traffic, rekey and teardown with software
 encryption first, independently of any EIP97 testing.
 
+For a short rekey test on the isolated board, pair a DCO server with a
+userspace client. Set `reneg-sec 16 16` and `tran-window 10` on both
+test peers and send traffic in both directions for at least 50 seconds.
+At verbosity 6, check that the server swaps keys before the client retires
+the previous key in each of the first two transitions. Check packet loss
+and key synchronization errors. Repeat with the normal service timers.
+
 ### Experimental EIP97 support
 
 The full and recovery profiles leave the GRX500 SafeXcel driver out. The
