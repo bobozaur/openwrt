@@ -88,12 +88,25 @@ VPN processing has separate requirements:
 
 * WireGuard uses the kernel's ChaCha20 and Poly1305 library implementations.
   The full image builds the MIPS optimizations for both.
-* OpenVPN includes kernel data channel offload (DCO). Check the connection
-  log for actual DCO use; peer capabilities, cipher and configuration matter.
-  DCO moves packet processing into the kernel. Encryption can still use CPU.
+* OpenVPN includes kernel data channel offload (DCO). **Keep DCO disabled
+  on an in-service AX50.** In LuCI, select **Disable Data Channel Offloading
+  (DCO) support** under Topology. The equivalent setting in an OpenVPN
+  interface in `/etc/config/network` is `option disable_dco '1'`. A standalone
+  OpenVPN configuration uses `disable-dco`. Compatible profiles can otherwise
+  select DCO automatically. DCO moves packet processing into the kernel;
+  encryption can still run on the CPU.
 * IPsec ESP and OpenVPN DCO can select kernel Crypto API implementations.
   `/proc/crypto` lists registered algorithms and drivers. Registration by
   itself does not establish which driver handled a connection.
+
+An AX50 running the full profile at `36b38d012a` rebooted unexpectedly
+during an isolated OpenVPN DCO test. No serial trace or persistent crash
+log was available to establish the cause or the last completed test step.
+The image did not include EIP97 support. OpenVPN with DCO disabled completed
+an AES-256-GCM connection on the same build. Qualify DCO on a spare board
+with serial logging and a recovery path before enabling it in service.
+Verify tunnel setup, two-way traffic, rekey and teardown with software
+encryption first, independently of any EIP97 testing.
 
 ### Experimental EIP97 support
 
