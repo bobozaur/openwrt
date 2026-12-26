@@ -56,6 +56,15 @@ Linux CPU 0 and CPU 1 run on physical VPE 0 and VPE 2, one per core.
 Use Linux CPU numbers for affinity and packet steering. The other hardware
 threads are outside the port's boot and interrupt configuration.
 
+For services running on the router, `network.@globals[0].steering_flows`
+also enables Receive Flow Steering (RFS) when packet steering is on. The
+default is zero. A value of `128` requests 128 socket entries and 128 entries
+per receive queue. Linux rounds each table up to a power of two. The script
+preserves an existing nonzero `net.core.rps_sock_flow_entries` setting and
+avoids resetting unchanged tables on reload. Check the socket count and
+`/sys/class/net/wan/queues/rx-*/rps_flow_cnt` together. This option follows
+local socket activity; it does not accelerate forwarded traffic or encryption.
+
 Measure a forwarded connection between two external hosts. Compare
 `ethtool -S wan | grep pae_` before and during a sustained transfer.
 `pae_add_accepted` counts admissions, `pae_active_sessions` counts live

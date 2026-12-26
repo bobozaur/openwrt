@@ -1,6 +1,6 @@
 #!/usr/bin/env ucode
 'use strict';
-import { glob, basename, dirname, readlink, readfile, realpath, writefile, error, open } from "fs";
+import { glob, basename, dirname, readlink, readfile, realpath, writefile, error, open, unlink } from "fs";
 
 let napi_weight = 1.0;
 let cpu_thread_weight = 0.75;
@@ -11,6 +11,9 @@ let disable;
 let cpus;
 let all_cpus;
 let local_flows = 0;
+let failed = false;
+// net/core/sysctl_net_core.c: rps_sock_flow_sysctl() rejects larger tables.
+const max_sock_flows = 1 << 29;
 
 while (length(ARGV) > 0) {
 	let arg = shift(ARGV);
@@ -28,7 +31,12 @@ while (length(ARGV) > 0) {
 		all_cpus = true;
 		break;
 	case '-l':
-		local_flows = +shift(ARGV);
+		let count = shift(ARGV);
+		if (!match(count, /^\d+$/) || int(count, 10) > max_sock_flows) {
+			warn(`Invalid steering flow count: ${count}\n`);
+			exit(1);
+		}
+		local_flows = int(count, 10);
 		break;
 	}
 }
@@ -65,25 +73,70 @@ function cpu_mask(cpu)
 	return sprintf("%x", mask);
 }
 
-function set_netdev_cpu(dev, cpu, rx_queue) {
-	rx_queue ??= "rx-*";
-	let queues = glob(`/sys/class/net/${dev}/queues/${rx_queue}/rps_cpus`);
-	let val = cpu_mask(cpu);
+function set_value(path, value) {
+	if (debug || do_nothing)
+		warn(`echo ${value} > ${path}\n`);
+	if (do_nothing || writefile(path, `${value}`) != null)
+		return true;
+	warn(`Unable to set ${path} to ${value}: ${error()}\n`);
+	failed = true;
+	return false;
+}
+
+function configure_rfs() {
+	// Linux requires both the socket table and each receive queue's table.
+	// Both round up to powers of two and discard their history on a write.
+	let entries = '/proc/sys/net/core/rps_sock_flow_entries';
+	let state = '/var/run/packet-steering.rfs';
+	let owned = int(readfile(state)) || 0;
 	if (disable)
-		val = 0;
-	for (let queue in queues) {
-		if (debug || do_nothing)
-			warn(`echo ${val} > ${queue}\n`);
-		if (!do_nothing)
-			writefile(queue, `${val}`);
+		local_flows = 0;
+	if (!local_flows && !owned)
+		return;
+
+	let size = local_flows ? 1 : 0;
+	while (size < local_flows)
+		size *= 2;
+	local_flows = size;
+
+	let current = readfile(entries);
+	if (current == null) {
+		warn(`Unable to read ${entries}: ${error()}\n`);
+		local_flows = 0;
+		failed = true;
+		return;
 	}
-	queues = glob(`/sys/class/net/${dev}/queues/${rx_queue}/rps_flow_cnt`);
-	for (let queue in queues) {
-		if (debug || do_nothing)
-			warn(`echo ${local_flows} > ${queue}\n`);
-		if (!do_nothing)
-			writefile(queue, `${local_flows}`);
+	current = int(current);
+	// Leave an independently configured socket table in place. The
+	// volatile marker records only tables created from the kernel default.
+	let external = current && current != owned;
+	if (!external && current != local_flows && !set_value(entries, local_flows)) {
+		local_flows = current;
+		return;
 	}
+	let managed = external ? 0 : local_flows;
+	if (do_nothing || owned == managed)
+		return;
+	if (!managed) {
+		if (!unlink(state)) {
+			warn(`Unable to remove ${state}: ${error()}\n`);
+			failed = true;
+		}
+	} else if (!set_value(state, managed)) {
+		set_value(entries, current);
+		local_flows = current;
+	}
+}
+
+function set_netdev_cpu(dev, cpu, rx_queue) {
+	let base = `/sys/class/net/${dev}/queues/${rx_queue ?? 'rx-*'}`;
+	let mask = disable ? '0' : cpu_mask(cpu);
+	for (let path in glob(`${base}/rps_cpus`))
+		if (int(replace(trim(readfile(path)), /,/g, ''), 16) != int(mask, 16))
+			set_value(path, mask);
+	for (let path in glob(`${base}/rps_flow_cnt`))
+		if (int(readfile(path)) != local_flows)
+			set_value(path, local_flows);
 }
 
 function task_device_match(name, device)
@@ -111,6 +164,8 @@ cpus = map(glob("/sys/bus/cpu/devices/*"), (path) => {
 cpus = slice(cpus, 0, 64);
 if (length(cpus) < 2)
 	exit(0);
+
+configure_rfs();
 
 function cpu_add_weight(cpu_id, weight)
 {
@@ -278,3 +333,6 @@ for (let devname in phys_devs) {
 
 if (debug > 1)
 	warn(sprintf("devices: %.J\ncpus: %.J\n", phys_devs, cpus));
+
+if (failed)
+	exit(1);
