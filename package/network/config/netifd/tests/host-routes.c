@@ -37,12 +37,13 @@ int system_del_route(struct device *dev, struct device_route *route)
 
 time_t system_get_rtime(void) { return 900; }
 bool device_ipv6_enabled(const struct device *dev) { return true; }
-void interface_set_available(struct interface *iface, bool available) { assert(available); }
+void interface_set_available(struct interface *iface, bool available) { iface->available = available; }
 void interface_add_user(struct interface_user *user, struct interface *iface) { user->iface = iface; }
 void interface_remove_user(struct interface_user *user) { user->iface = NULL; }
 
 static void init_state(struct proto_ext_state *state)
 {
+	tunnel.state = IFS_SETUP;
 	state->proto.iface = &tunnel;
 	INIT_LIST_HEAD(&state->deps);
 	INIT_LIST_HEAD(&state->retired_deps);
@@ -61,7 +62,7 @@ static void add_peer(struct proto_ext_state *state, const char *endpoint)
 	assert(wan.host_routes.avl.count == 1);
 }
 
-static struct device_route *add_route(bool v6, const char *endpoint)
+static struct device_route *make_route(bool v6, const char *endpoint)
 {
 	struct device_route *route = calloc(1, sizeof(*route));
 
@@ -72,6 +73,13 @@ static struct device_route *add_route(bool v6, const char *endpoint)
 		assert(inet_pton(v6 ? AF_INET6 : AF_INET, endpoint, &route->addr) == 1);
 		route->valid_until = 899;
 	}
+	return route;
+}
+
+static struct device_route *add_route(bool v6, const char *endpoint)
+{
+	struct device_route *route = make_route(v6, endpoint);
+
 	vlist_add(&wan.proto_ip.route, &route->node, route);
 	return route;
 }
@@ -127,6 +135,87 @@ static void run(bool v6, const char *endpoint)
 static void address_update(struct vlist_tree *tree, struct vlist_node *node,
 			   struct vlist_node *old)
 {
+}
+
+static void takeover(bool v6, const char *endpoint, bool late)
+{
+	struct proto_ext_state state = {};
+	struct device_route *route;
+	unsigned int before;
+
+	init_state(&state);
+	add_route(v6, NULL);
+	if (late) {
+		add_peer(&state, endpoint);
+		proto_ext_clear_host_dep(&state);
+		assert(installed);
+	}
+
+	route = make_route(v6, endpoint);
+	route->valid_until = 1000;
+	if (!v6) {
+		/* DHCP uses the WAN address as the preferred IPv4 source. */
+		route->sourcemask = 32;
+		assert(inet_pton(AF_INET, "192.0.2.2", &route->source) == 1);
+	}
+	vlist_add(&wan.proto_ip.route, &route->node, route);
+	before = writes;
+	if (!late) {
+		add_peer(&state, endpoint);
+		proto_ext_clear_host_dep(&state);
+	}
+	interface_ip_valid_until_handler(&valid_until_timeout);
+	assert(installed && writes == before && !wan.host_routes.avl.count);
+	vlist_flush_all(&wan.proto_ip.route);
+	assert(!installed);
+}
+
+static void tunnel_down(struct interface_proto_state *proto, enum interface_proto_event ev)
+{
+	assert(ev == IFPEV_DOWN);
+	proto->iface->state = IFS_DOWN;
+}
+
+static void stopped(bool v6, const char *endpoint)
+{
+	struct proto_ext_state state = {};
+	struct proto_ext_dep *dep;
+	unsigned int before;
+
+	init_state(&state);
+	add_route(v6, NULL);
+	add_peer(&state, endpoint);
+	dep = list_first_entry(&state.deps, struct proto_ext_dep, list);
+	tunnel.state = IFS_TEARDOWN;
+	tunnel.autostart = false;
+	state.sm = S_TEARDOWN;
+	state.proto.proto_event = tunnel_down;
+	proto_ext_task_finish(&state, NULL);
+	assert(tunnel.state == IFS_DOWN);
+	interface_ip_valid_until_handler(&valid_until_timeout);
+	assert(!installed);
+	before = writes;
+	wan.state = IFS_DOWN;
+	dep->dep.cb(&dep->dep, &wan, IFEV_DOWN);
+	assert(!dep->dep.iface && !tunnel.available);
+	vlist_flush_all(&wan.proto_ip.route);
+	wan.state = IFS_UP;
+	dep->dep.cb(&dep->dep, &wan, IFEV_UP);
+	assert(!dep->dep.iface && !tunnel.available);
+	add_route(v6, NULL);
+	dep->dep.cb(&dep->dep, &wan, IFEV_UPDATE);
+	interface_ip_valid_until_handler(&valid_until_timeout);
+	assert(dep->dep.iface == &wan && tunnel.available);
+	assert(!installed && writes == before && !wan.host_routes.avl.count);
+
+	proto_ext_clear_host_dep(&state);
+	tunnel.state = IFS_SETUP;
+	add_peer(&state, endpoint);
+	assert(installed);
+	proto_ext_clear_host_dep(&state);
+	interface_ip_valid_until_handler(&valid_until_timeout);
+	assert(!installed);
+	vlist_flush_all(&wan.proto_ip.route);
 }
 
 static void connected(bool v6, const char *endpoint, const char *local)
@@ -194,6 +283,11 @@ int main(void)
 	assert(!avl_insert(&interfaces.avl, &wan.node.avl));
 	run(false, "192.0.2.1");
 	run(true, "2001:db8::1");
+	takeover(false, "192.0.2.1", false);
+	takeover(false, "192.0.2.1", true);
+	takeover(true, "2001:db8::1", true);
+	stopped(false, "192.0.2.1");
+	stopped(true, "2001:db8::1");
 	connected(false, "192.0.2.200", "192.0.2.2");
 	connected(true, "2001:db8::8000:0:0:1", "2001:db8::2");
 	return 0;

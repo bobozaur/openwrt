@@ -1,0 +1,750 @@
+Subject: [PATCH] netifd: manage tunnel endpoint routes with their dependencies
+
+Exclude the renewing tunnel when looking up its own endpoints. Track one
+exception per destination on the chosen underlay and retain its users
+across route replacement. Hold the old set until the renewal publishes
+its link. Reap unused exceptions on the existing expiry pass. Direct
+ubus requests have no matching release and remain independent.
+
+Follow prefix changes and route expiry. Borrow existing main-table host
+routes, including a route that replaces the exception before cleanup.
+IPv4 uses a preferred source, while IPv6 can match a source prefix. Use
+the effective IPv6 priority on removal to avoid a wildcard deletion.
+
+Separate lookup from acquisition so retained availability watches can
+observe WAN recovery without installing routes for a stopped protocol.
+
+--- a/interface-ip.c
++++ b/interface-ip.c
+@@ -131,19 +131,14 @@
+ }
+ 
+ static bool
+-match_if_addr(union if_addr *a1, union if_addr *a2, int mask)
++match_if_addr(const union if_addr *a1, const union if_addr *a2, unsigned int mask)
+ {
+-	union if_addr *p1, *p2;
++	const uint8_t *p1 = (const uint8_t *)a1, *p2 = (const uint8_t *)a2;
++	unsigned int bytes = mask / 8, bits = mask % 8;
+ 
+-	p1 = alloca(sizeof(*a1));
+-	p2 = alloca(sizeof(*a2));
+-
+-	memcpy(p1, a1, sizeof(*a1));
+-	clear_if_addr(p1, mask);
+-	memcpy(p2, a2, sizeof(*a2));
+-	clear_if_addr(p2, mask);
+-
+-	return !memcmp(p1, p2, sizeof(*p1));
++	if (mask > sizeof(*a1) * 8 || memcmp(p1, p2, bytes))
++		return false;
++	return !bits || !((p1[bytes] ^ p2[bytes]) >> (8 - bits));
+ }
+ 
+ static int set_ip_source_policy(bool add, bool v6, unsigned int priority,
+@@ -262,7 +257,7 @@
+ 	struct device_addr *addr;
+ 
+ 	vlist_for_each_element(&ip->addr, addr, node) {
+-		if (!addr->enabled)
++		if (!addr->enabled || addr->failed)
+ 			continue;
+ 
+ 		if (v6 != ((addr->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
+@@ -294,21 +289,19 @@
+ 	struct device_route *route;
+ 
+ 	vlist_for_each_element(&ip->route, route, node) {
+-		if (!route->enabled)
++		/* route_cmp() orders prefixes longest first. The effective
++		 * metric includes any value inherited from the interface. */
++		if (*res && route->mask < (*res)->mask)
++			break;
++		if (*res && route->mask == (*res)->mask && route->metric >= (*res)->metric)
+ 			continue;
+-
+-		if (v6 != ((route->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
++		if (!route->enabled || route->failed || (route->flags & DEVROUTE_TABLE))
+ 			continue;
+ 
+-		if (!match_if_addr(&route->addr, a, route->mask))
+-			continue;
+-
+-		if (route->flags & DEVROUTE_TABLE)
++		if (v6 != ((route->flags & DEVADDR_FAMILY) == DEVADDR_INET6))
+ 			continue;
+ 
+-		if (!*res || route->mask > (*res)->mask ||
+-	            ((route->mask == (*res)->mask) && (route->flags & DEVROUTE_METRIC)
+-		     && (route->metric < (*res)->metric)))
++		if (match_if_addr(&route->addr, a, route->mask))
+ 			*res = route;
+ 	}
+ }
+@@ -328,41 +321,133 @@
+ 	__find_ip_route_target(&iface->config_ip, a, v6, route);
+ }
+ 
++struct host_route {
++	struct device_route route;
++	struct list_head users;
++	bool persistent;
++	bool waiting_for_route;
++};
++
++/* One selected path per destination on this interface. Changes to path
++ * attributes must replace that entry even when the metric changes. */
++static int
++host_route_cmp(const void *k1, const void *k2, void *ptr)
++{
++	const struct device_route *a = k1, *b = k2;
++
++	if (a->mask != b->mask)
++		return a->mask - b->mask;
++	return memcmp(&a->addr, &b->addr, sizeof(a->addr));
++}
++
++static bool
++interface_is_host_path(const struct device_route *path, bool v6)
++{
++	/* IPv4 uses the source as RTA_PREFSRC. Only IPv6 includes a source
++	 * prefix in the lookup key. */
++	return path->mask == (v6 ? 128 : 32) && !(v6 && path->sourcemask) &&
++		!(path->flags & DEVROUTE_NODEV) &&
++		(!(path->flags & (DEVROUTE_TABLE | DEVROUTE_SRCTABLE)) ||
++		 path->table == RT_TABLE_MAIN) &&
++		(!(path->flags & DEVROUTE_TYPE) || path->type == RTN_UNICAST);
++}
++
++static int
++interface_host_metric(const struct device_route *path, bool v6)
++{
++	/* Metric zero on IPv6 means 1024 on add and a wildcard on delete. */
++	return v6 && !path->metric ? IP6_RT_PRIO_USER : path->metric;
++}
++
++static struct host_route *
++interface_set_host_route(struct interface *iface, const union if_addr *addr, bool v6,
++			 const struct device_route *path)
++{
++	struct host_route *host;
++	struct device_route *route, key = {
++		.mask = v6 ? 128 : 32,
++		.flags = v6 ? DEVADDR_INET6 : DEVADDR_INET4,
++		.iface = iface,
++	};
++
++	memcpy(&key.addr, addr, v6 ? sizeof(addr->in6) : sizeof(addr->in));
++	route = vlist_find(&iface->host_routes, &key, route, node);
++	if (!path) {
++		/* Keep track of a connected endpoint if the WAN prefix changes. */
++		if (route && !route->enabled)
++			return container_of(route, struct host_route, route);
++		key.flags |= DEVADDR_EXTERNAL;
++		goto replace;
++	}
++
++	key.flags |= path->flags & (DEVROUTE_ONLINK | DEVROUTE_MTU | DEVROUTE_METRIC);
++	if (v6 && !path->metric)
++		key.flags |= DEVROUTE_METRIC;
++	key.nexthop = path->nexthop;
++	key.mtu = path->mtu;
++	key.metric = interface_host_metric(path, v6);
++	key.table = path->table;
++	key.valid_until = path->valid_until;
++
++	/* A main-table host route already supplies the exception. Borrow
++	 * that entry so releasing the last dependency leaves it intact. */
++	if (interface_is_host_path(path, v6)) {
++		key.flags |= DEVADDR_EXTERNAL;
++		if (route && route->metric == key.metric)
++			route->flags |= DEVADDR_EXTERNAL;
++	}
++
++	if (route && route->enabled && !route->failed &&
++	    route->flags == key.flags && route->metric == key.metric &&
++	    route->mtu == key.mtu && route->table == key.table &&
++	    !memcmp(&route->nexthop, &key.nexthop, sizeof(key.nexthop))) {
++		route->valid_until = key.valid_until;
++		return container_of(route, struct host_route, route);
++	}
++
++replace:
++	host = calloc(1, sizeof(*host));
++	if (!host)
++		return NULL;
++	INIT_LIST_HEAD(&host->users);
++	route = &host->route;
++	*route = key;
++	vlist_add(&iface->host_routes, &route->node, route);
++	if (!path) {
++		route->enabled = false;
++		host->waiting_for_route = true;
++		return host;
++	}
++	return route->enabled && !route->failed ? host : NULL;
++}
++
+ struct interface *
+-interface_ip_add_target_route(union if_addr *addr, bool v6, struct interface *iface,
+-			      bool exclude)
++interface_ip_find_target_route(union if_addr *addr, bool v6, struct interface *iface,
++			       bool exclude, struct device_route **path)
+ {
+-	struct device_route *route, *r_next = NULL;
+-	bool defaultroute_target = false;
+-	union if_addr addr_zero;
+-	int addrsize = v6 ? sizeof(addr->in6) : sizeof(addr->in);
+-	struct interface *exclude_iface = NULL;
++	struct device_route *r_next = NULL;
++	struct interface *exclude_iface = NULL, *connected = NULL;
+ 
+ 	if (exclude) {
+ 		exclude_iface = iface;
+ 		iface = NULL;
+ 	}
+ 
+-	memset(&addr_zero, 0, sizeof(addr_zero));
+-	if (memcmp(&addr_zero, addr, addrsize) == 0)
+-		defaultroute_target = true;
+-
+ 	if (iface) {
+-		/* look for locally addressable target first */
+ 		if (interface_ip_find_addr_target(iface, addr, v6))
+-			return iface;
+-
+-		/* do not stop at the first route, let the lookup compare
+-		 * masks to find the best match */
+-		interface_ip_find_route_target(iface, addr, v6, &r_next);
++			connected = iface;
++		else
++			interface_ip_find_route_target(iface, addr, v6, &r_next);
+ 	} else {
+ 		vlist_for_each_element(&interfaces, iface, node) {
+ 			if (iface == exclude_iface)
+ 				continue;
+ 
+ 			/* look for locally addressable target first */
+-			if (interface_ip_find_addr_target(iface, addr, v6))
+-				return iface;
++			if (interface_ip_find_addr_target(iface, addr, v6)) {
++				connected = iface;
++				break;
++			}
+ 
+ 			/* do not stop at the first route, let the lookup compare
+ 			 * masks to find the best match */
+@@ -370,28 +455,35 @@
+ 		}
+ 	}
+ 
+-	if (!r_next)
+-		return NULL;
++	if (path)
++		*path = connected ? NULL : r_next;
++	if (connected)
++		return connected;
++	return r_next ? r_next->iface : NULL;
++}
+ 
+-	iface = r_next->iface;
+-	if (defaultroute_target)
++struct interface *
++interface_ip_add_target_route(union if_addr *addr, bool v6, struct interface *iface,
++			      bool exclude, struct list_head *user)
++{
++	struct device_route *r_next;
++	struct host_route *host;
++	union if_addr zero = {};
++
++	iface = interface_ip_find_target_route(addr, v6, iface, exclude, &r_next);
++	if (!iface || (!r_next && !user) ||
++	    !memcmp(&zero, addr, v6 ? sizeof(addr->in6) : sizeof(addr->in)))
+ 		return iface;
+ 
+-	route = calloc(1, sizeof(*route));
+-	if (!route)
++	host = interface_set_host_route(iface, addr, v6, r_next);
++	if (!host)
+ 		return NULL;
+ 
+-	route->flags = v6 ? DEVADDR_INET6 : DEVADDR_INET4;
+-	route->mask = v6 ? 128 : 32;
+-	memcpy(&route->addr, addr, addrsize);
+-	memcpy(&route->nexthop, &r_next->nexthop, sizeof(route->nexthop));
+-	route->mtu = r_next->mtu;
+-	route->metric = r_next->metric;
+-	route->table = r_next->table;
+-	route->valid_until = r_next->valid_until;
+-	route->iface = iface;
+-	vlist_add(&iface->host_routes, &route->node, route);
+-
++	/* Direct ubus requests have no matching release operation. */
++	if (user)
++		list_move(user, &host->users);
++	else
++		host->persistent = true;
+ 	return iface;
+ }
+ 
+@@ -967,6 +1059,28 @@
+ 	}
+ }
+ 
++/* An exact underlay route can take over the kernel entry after the last
++ * peer leaves but before its exception is reaped. Transfer ownership as
++ * soon as the route is installed. On withdrawal force a fresh lookup. */
++static void
++interface_sync_host_route(struct interface *iface, struct device_route *route, bool added)
++{
++	bool v6 = (route->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
++	struct device_route *host;
++
++	if (!interface_is_host_path(route, v6))
++		return;
++
++	host = vlist_find(&iface->host_routes, route, host, node);
++	if (!host || host == route || host->metric != interface_host_metric(route, v6))
++		return;
++
++	if (added)
++		host->flags |= DEVADDR_EXTERNAL;
++	else
++		host->enabled = false;
++}
++
+ static void
+ __interface_update_route(struct interface_ip_settings *ip,
+ 			 struct vlist_node *node_new,
+@@ -987,13 +1101,17 @@
+ 
+ 	if (node_old && node_new)
+ 		keep = !memcmp(&route_old->nexthop, &route_new->nexthop, sizeof(route_old->nexthop)) &&
++			(route_old->flags == route_new->flags) && (route_old->metric == route_new->metric) &&
++			(route_old->table == route_new->table) &&
+ 			(route_old->mtu == route_new->mtu) && (route_old->type == route_new->type) &&
+ 			(route_old->proto == route_new->proto) && !route_old->failed &&
+ 			(route_old->enabled == enable_route(ip, route_new));
+ 
+ 	if (node_old) {
+-		if (!(route_old->flags & DEVADDR_EXTERNAL) && route_old->enabled && !keep)
+-			system_del_route(dev, route_old);
++		if (!(route_old->flags & DEVADDR_EXTERNAL) && route_old->enabled && !keep) {
++			if (!system_del_route(dev, route_old))
++				interface_sync_host_route(iface, route_old, false);
++		}
+ 
+ 		free(route_old);
+ 	}
+@@ -1016,9 +1134,16 @@
+ 			     struct vlist_node *node_old)
+ {
+ 	struct interface_ip_settings *ip;
++	struct device_route *route;
+ 
+ 	ip = container_of(tree, struct interface_ip_settings, route);
+ 	__interface_update_route(ip, node_new, node_old);
++	if (!node_new)
++		return;
++
++	route = container_of(node_new, struct device_route, node);
++	if (route->enabled && !route->failed)
++		interface_sync_host_route(ip->iface, route, true);
+ }
+ 
+ static void
+@@ -1026,9 +1151,20 @@
+ 			     struct vlist_node *node_new,
+ 			     struct vlist_node *node_old)
+ {
+-	struct interface *iface;
++	struct interface *iface = container_of(tree, struct interface, host_routes);
++	struct host_route *old, *new;
+ 
+-	iface = container_of(tree, struct interface, host_routes);
++	if (node_old) {
++		old = container_of(node_old, struct host_route, route.node);
++		if (node_new) {
++			new = container_of(node_new, struct host_route, route.node);
++			list_splice_init(&old->users, &new->users);
++			new->persistent = old->persistent;
++		} else {
++			while (!list_empty(&old->users))
++				list_del_init(old->users.next);
++		}
++	}
+ 	__interface_update_route(&iface->proto_ip, node_new, node_old);
+ }
+ 
+@@ -1937,10 +2073,12 @@
+ 	if (enabled) {
+ 		interface_set_route_info(ip->iface, route);
+ 
+-		if (system_add_route(dev, route))
+-			route->failed = true;
+-	} else
+-		system_del_route(dev, route);
++		route->failed = system_add_route(dev, route) != 0;
++		if (!route->failed)
++			interface_sync_host_route(ip->iface, route, true);
++	} else if (!system_del_route(dev, route)) {
++		interface_sync_host_route(ip->iface, route, false);
++	}
+ }
+ 
+ void interface_ip_set_enabled(struct interface_ip_settings *ip, bool enabled)
+@@ -2032,9 +2170,13 @@
+ 
+ 	vlist_for_each_element(&ip->route, route, node)
+ 		interface_ip_set_route_enabled(ip, route, enabled);
+-	if (ip == &iface->proto_ip)
+-		vlist_for_each_element(&iface->host_routes, route, node)
+-			interface_ip_set_route_enabled(ip, route, enabled);
++	if (ip == &iface->proto_ip) {
++		struct host_route *host;
++
++		vlist_for_each_element(&iface->host_routes, host, route.node)
++			if (!host->waiting_for_route)
++				interface_ip_set_route_enabled(ip, &host->route, enabled);
++	}
+ 
+ 	vlist_for_each_element(&ip->neighbor, neighbor, node) {
+ 		bool active = interface_ip_enabled(ip, neighbor->flags);
+@@ -2090,6 +2232,8 @@
+ 			vlist_delete(&ip->route, &route->node);
+ }
+ 
++static void interface_host_routes_refresh(struct interface *iface, time_t expired_before);
++
+ void
+ interface_ip_update_ipv6(struct interface *iface)
+ {
+@@ -2097,6 +2241,7 @@
+ 	interface_ip_invalidate_external_v6(&iface->proto_ip);
+ 	interface_ip_set_enabled(&iface->config_ip, iface->config_ip.enabled);
+ 	interface_ip_set_enabled(&iface->proto_ip, iface->proto_ip.enabled);
++	interface_host_routes_refresh(iface, 0);
+ }
+ 
+ void
+@@ -2113,47 +2258,43 @@
+ }
+ 
+ static void
+-interface_host_routes_refresh(struct interface *iface)
++interface_host_routes_refresh(struct interface *iface, time_t expired_before)
+ {
+-	struct device_route *route, *tmp, *r_next, *r_new;
++	struct device_route *route, *tmp, *r_next;
+ 
+ 	vlist_for_each_element_safe(&iface->host_routes, route, node, tmp) {
++		struct host_route *host = container_of(route, struct host_route, route);
+ 		bool v6 = (route->flags & DEVADDR_FAMILY) == DEVADDR_INET6;
+ 
+-		r_next = NULL;
+-		interface_ip_find_route_target(iface, &route->addr, v6, &r_next);
+-		if (!r_next) {
++		if (!host->persistent && list_empty(&host->users)) {
+ 			vlist_delete(&iface->host_routes, &route->node);
+ 			continue;
+ 		}
+ 
+-		if (!memcmp(&route->nexthop, &r_next->nexthop, sizeof(route->nexthop)) &&
+-		    route->mtu == r_next->mtu && route->metric == r_next->metric &&
+-		    route->table == r_next->table) {
+-			route->valid_until = r_next->valid_until;
+-			continue;
++		if (expired_before) {
++			if (host->waiting_for_route)
++				continue;
++			if (route->enabled && (!route->valid_until || route->valid_until >= expired_before))
++				continue;
+ 		}
+ 
+-		r_new = calloc(1, sizeof(*r_new));
+-		if (!r_new)
+-			continue;
+-
+-		r_new->flags = route->flags;
+-		r_new->mask = route->mask;
+-		memcpy(&r_new->addr, &route->addr, sizeof(r_new->addr));
+-		memcpy(&r_new->nexthop, &r_next->nexthop, sizeof(r_new->nexthop));
+-		r_new->mtu = r_next->mtu;
+-		r_new->metric = r_next->metric;
+-		r_new->table = r_next->table;
+-		r_new->valid_until = r_next->valid_until;
+-		r_new->iface = iface;
+-
+-		/* metric/table are part of the vlist key; a changed key means
+-		 * the old node is not replaced by the add below */
+-		if (route_cmp(r_new, route, NULL))
++		r_next = NULL;
++		interface_ip_find_route_target(iface, &route->addr, v6, &r_next);
++		/* A connected prefix needs no gateway exception. Preserve an
++		 * explicit host route if it already supplies the kernel entry. */
++		if (r_next && !interface_is_host_path(r_next, v6) &&
++		    interface_ip_find_addr_target(iface, &route->addr, v6))
++			r_next = NULL;
++		if (r_next) {
++			interface_set_host_route(iface, &route->addr, v6, r_next);
++		} else if (list_empty(&host->users)) {
+ 			vlist_delete(&iface->host_routes, &route->node);
+-
+-		vlist_add(&iface->host_routes, &r_new->node, r_new);
++		} else {
++			/* The WAN can lose and regain a route without going down.
++			 * Withdraw the exception and retry on the next update. */
++			interface_ip_set_route_enabled(&iface->proto_ip, route, false);
++			host->waiting_for_route = true;
++		}
+ 	}
+ }
+ 
+@@ -2167,8 +2308,7 @@
+ 	vlist_flush(&ip->prefix);
+ 	vlist_flush(&ip->neighbor);
+ 
+-	if (ip == &ip->iface->proto_ip)
+-		interface_host_routes_refresh(ip->iface);
++	interface_host_routes_refresh(ip->iface, 0);
+ 
+ 	interface_write_resolv_conf(ip->iface->jail);
+ }
+@@ -2204,7 +2344,7 @@
+ {
+ 	__interface_ip_init(&iface->proto_ip, iface);
+ 	__interface_ip_init(&iface->config_ip, iface);
+-	vlist_init(&iface->host_routes, route_cmp, interface_update_host_route);
++	vlist_init(&iface->host_routes, host_route_cmp, interface_update_host_route);
+ }
+ 
+ static void
+@@ -2219,10 +2359,13 @@
+ 		struct device_addr *addr, *addrp;
+ 		struct device_route *route, *routep;
+ 		struct device_prefix *pref, *prefp;
++		bool addr_expired = false;
+ 
+ 		vlist_for_each_element_safe(&iface->proto_ip.addr, addr, node, addrp)
+-			if (addr->valid_until && addr->valid_until < now)
++			if (addr->valid_until && addr->valid_until < now) {
+ 				vlist_delete(&iface->proto_ip.addr, &addr->node);
++				addr_expired = true;
++			}
+ 
+ 		vlist_for_each_element_safe(&iface->proto_ip.route, route, node, routep)
+ 			if (route->valid_until && route->valid_until < now)
+@@ -2232,9 +2375,9 @@
+ 			if (route->valid_until && route->valid_until < now)
+ 				vlist_delete(&iface->config_ip.route, &route->node);
+ 
+-		vlist_for_each_element_safe(&iface->host_routes, route, node, routep)
+-			if (route->valid_until && route->valid_until < now)
+-				vlist_delete(&iface->host_routes, &route->node);
++		/* Host routes inherit their path's lifetime. After expiry a
++		 * less specific route may still reach the same endpoint. */
++		interface_host_routes_refresh(iface, addr_expired ? 0 : now);
+ 
+ 		vlist_for_each_element_safe(&iface->proto_ip.prefix, pref, node, prefp)
+ 			if (pref->valid_until && pref->valid_until < now)
+--- a/interface-ip.h
++++ b/interface-ip.h
+@@ -189,8 +189,10 @@
+ void interface_ip_update_ipv6(struct interface *iface);
+ void interface_ip_update_metric(struct interface_ip_settings *ip, int metric);
+ 
++struct interface *interface_ip_find_target_route(union if_addr *addr, bool v6, struct interface *iface,
++						 bool exclude, struct device_route **path);
+ struct interface *interface_ip_add_target_route(union if_addr *addr, bool v6, struct interface *iface,
+-						bool exclude);
++						bool exclude, struct list_head *user);
+ 
+ struct device_prefix* interface_ip_add_device_prefix(struct interface *iface,
+ 		struct in6_addr *addr, uint8_t length, time_t valid_until, time_t preferred_until,
+--- a/proto-ext.c
++++ b/proto-ext.c
+@@ -55,7 +55,9 @@
+ static void
+ proto_ext_update_host_dep(struct proto_ext_dep *dep)
+ {
+-	struct interface *iface = NULL;
++	struct proto_ext_state *state = dep->proto;
++	struct interface *tunnel = state->proto.iface;
++	struct interface *iface = tunnel;
+ 
+ 	if (dep->dep.iface)
+ 		goto out;
+@@ -67,8 +69,19 @@
+ 			goto out;
+ 	}
+ 
+-	if (!dep->any)
+-		iface = interface_ip_add_target_route(&dep->host, dep->v6, iface, false);
++	if (!dep->any) {
++		/* Retained watches can wake a stopped protocol. Only an active
++		 * setup or renewal should acquire an endpoint exception. */
++		bool exclude = !dep->interface[0];
++
++		if (tunnel->state == IFS_DOWN || tunnel->state == IFS_TEARDOWN ||
++		    state->sm == S_TEARDOWN || state->sm == S_SETUP_ABORT)
++			iface = interface_ip_find_target_route(&dep->host, dep->v6, iface,
++							       exclude, NULL);
++		else
++			iface = interface_ip_add_target_route(&dep->host, dep->v6, iface,
++							      exclude, &dep->route_user);
++	}
+ 
+ 	if (!iface)
+ 		goto out;
+@@ -82,18 +95,47 @@
+ }
+ 
+ static void
+-proto_ext_clear_host_dep(struct proto_ext_state *state)
++proto_ext_release_retired(struct proto_ext_state *state)
+ {
+ 	struct proto_ext_dep *dep, *tmp;
+ 
+-	list_for_each_entry_safe(dep, tmp, &state->deps, list) {
+-		interface_remove_user(&dep->dep);
++	list_for_each_entry_safe(dep, tmp, &state->retired_deps, list) {
++		list_del(&dep->route_user);
+ 		list_del(&dep->list);
+ 		free(dep);
+ 	}
+ }
+ 
+ static void
++proto_ext_retire_host_dep(struct proto_ext_state *state)
++{
++	struct proto_ext_dep *dep;
++
++	proto_ext_release_retired(state);
++	list_for_each_entry(dep, &state->deps, list)
++		interface_remove_user(&dep->dep);
++	list_splice_init(&state->deps, &state->retired_deps);
++}
++
++static void
++proto_ext_clear_host_dep(struct proto_ext_state *state)
++{
++	proto_ext_retire_host_dep(state);
++	proto_ext_release_retired(state);
++}
++
++static void
++proto_ext_release_host_routes(struct proto_ext_state *state)
++{
++	struct proto_ext_dep *dep;
++
++	/* Keep the availability watches for the next setup. */
++	list_for_each_entry(dep, &state->deps, list)
++		list_del_init(&dep->route_user);
++	proto_ext_release_retired(state);
++}
++
++static void
+ proto_ext_if_up_cb(struct interface_user *dep, struct interface *iface,
+ 		   enum interface_event ev)
+ {
+@@ -117,12 +159,15 @@
+ 		return;
+ 
+ 	pdep = container_of(dep, struct proto_ext_dep, dep);
++	list_del_init(&pdep->route_user);
+ 	interface_remove_user(dep);
+ 	dep->cb = proto_ext_if_up_cb;
+ 	interface_add_user(dep, NULL);
+ 
+ 	state = pdep->proto;
+-	if (state->sm == S_IDLE) {
++	if (state->proto.iface->state == IFS_DOWN) {
++		proto_ext_check_dependencies(state);
++	} else if (state->sm == S_IDLE) {
+ 		state->proto.proto_event(&state->proto, IFPEV_LINK_LOST);
+ 		state->proto.cb(&state->proto, PROTO_CMD_TEARDOWN, false);
+ 	}
+@@ -187,6 +232,7 @@
+ 		uloop_timeout_cancel(&state->checkup_timeout);
+ 		state->sm = S_IDLE;
+ 		state->token[0] = 0;
++		proto_ext_release_host_routes(state);
+ 		state->proto.proto_event(&state->proto, IFPEV_DOWN);
+ 		break;
+ 	}
+@@ -539,6 +585,7 @@
+ 		proto_ext_parse_data(state->proto.iface, cur);
+ 
+ 	interface_update_complete(state->proto.iface);
++	proto_ext_release_retired(state);
+ 
+ 	if ((state->sm != S_SETUP_ABORT) && (state->sm != S_TEARDOWN)) {
+ 		state->proto.proto_event(&state->proto, IFPEV_UP);
+@@ -691,6 +738,9 @@
+ 	if (state->sm == S_TEARDOWN || state->sm == S_SETUP_ABORT)
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
++	if (!strcmp(ifname, state->proto.iface->name))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
+ 	dep = calloc(1, sizeof(*dep) + strlen(ifname) + 1);
+ 	if (!dep)
+ 		return UBUS_STATUS_UNKNOWN_ERROR;
+@@ -707,6 +757,7 @@
+ 	}
+ 
+ 	dep->proto = state;
++	INIT_LIST_HEAD(&dep->route_user);
+ 	strcpy(dep->interface, ifname);
+ 
+ 	dep->dep.cb = proto_ext_if_up_cb;
+@@ -789,12 +840,11 @@
+ 	case 7:
+ 		return proto_ext_setup_failed(state);
+ 	case 8:
+-		/* A successful in-place update republishes its complete dependency
+-		 * set. Retire old watches only once the protocol is ready to do so.
+-		 */
++		/* Drop old watches now. Hold their routes until the replacement
++		 * set is published so an intervening expiry tick cannot cause a gap. */
+ 		if (!tb[NOTIFY_TOKEN] || state->sm == S_TEARDOWN || state->sm == S_SETUP_ABORT)
+ 			return UBUS_STATUS_PERMISSION_DENIED;
+-		proto_ext_clear_host_dep(state);
++		proto_ext_retire_host_dep(state);
+ 		return 0;
+ 	default:
+ 		return UBUS_STATUS_INVALID_ARGUMENT;
+@@ -846,6 +896,7 @@
+ 		     int dir_fd)
+ {
+ 	INIT_LIST_HEAD(&state->deps);
++	INIT_LIST_HEAD(&state->retired_deps);
+ 
+ 	state->config = malloc(blob_pad_len(attr));
+ 	if (!state->config)
+--- a/proto-ext.h
++++ b/proto-ext.h
+@@ -47,10 +47,12 @@
+ 	char token[80];
+ 
+ 	struct list_head deps;
++	struct list_head retired_deps;
+ };
+ 
+ struct proto_ext_dep {
+ 	struct list_head list;
++	struct list_head route_user;
+ 
+ 	struct proto_ext_state *proto;
+ 	struct interface_user dep;
+--- a/ubus.c
++++ b/ubus.c
+@@ -93,7 +93,7 @@
+ 	if (!inet_pton(v6 ? AF_INET6 : AF_INET, blobmsg_data(tb[HR_TARGET]), &a))
+ 		return UBUS_STATUS_INVALID_ARGUMENT;
+ 
+-	iface = interface_ip_add_target_route(&a, v6, iface, exclude);
++	iface = interface_ip_add_target_route(&a, v6, iface, exclude, NULL);
+ 	if (!iface)
+ 		return UBUS_STATUS_NOT_FOUND;
+ 
